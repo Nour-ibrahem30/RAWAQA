@@ -228,6 +228,10 @@ model Product {
   @@index([status, createdAt])
   @@index([categoryId, status])
   @@index([price, status])
+  // pg_trgm GIN indexes for ILIKE search (see migration 20260924013133)
+  @@index([nameAr(ops: raw("gin_trgm_ops"))], type: Gin, map: "products_nameAr_trgm_idx")
+  @@index([nameEn(ops: raw("gin_trgm_ops"))], type: Gin, map: "products_nameEn_trgm_idx")
+  @@index([sku(ops: raw("gin_trgm_ops"))], type: Gin, map: "products_sku_trgm_idx")
   @@map("products")
 }
 

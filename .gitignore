@@ -2,3 +2,15 @@
 .env*
 .neon
 node_modules/
+
+# Git worktrees (local development)
+.worktrees/
+
+# Wrangler dry-run artifacts
+backend/.wrangler-dry/
+
+# Vitest cache
+frontend/.vitest/
+
+# Playwright/Vitest test results
+frontend/test-results/
