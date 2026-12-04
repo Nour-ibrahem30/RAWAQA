@@ -205,7 +205,7 @@ export const mergeGuestCart = async (
     return getOrCreateCart(userId);
   }
 
-  let userCart = await cartRepository.findByUserId(userId);
+  const userCart = await cartRepository.findByUserId(userId);
 
   if (!userCart) {
     // Reassign guest cart to authenticated user

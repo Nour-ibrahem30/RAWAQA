@@ -15,6 +15,8 @@ import { Request, Response, NextFunction } from 'express';
 import { env } from '../config/env';
 import { logInfo, logError } from '../config/logger';
 import { isCloudflareWorker } from '../lib/worker-runtime';
+import { matchesDeclaredType } from '../lib/image-validation';
+import { isR2UploadEnabled } from '../lib/storage/image-storage';
 
 // ─── Cloudinary setup ─────────────────────────────────────────────────────────
 let cloudinaryConfigured = false;
@@ -22,6 +24,7 @@ let cloudinaryV2: typeof import('cloudinary').v2 | null = null;
 
 if (env.CLOUDINARY_ENABLED && env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET) {
   try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded only when Cloudinary is enabled
     const { v2 } = require('cloudinary') as typeof import('cloudinary');
     v2.config({
       cloud_name: env.CLOUDINARY_CLOUD_NAME,
@@ -47,7 +50,7 @@ const uploadDir = path.resolve(env.UPLOAD_DESTINATION || 'uploads/products');
 // only; Node/Render behavior is unchanged (same existsSync/mkdirSync as before).
 // Note: local-disk uploads themselves are not Worker-ready until the deferred R2
 // phase — this guard only lets the module load so the HTTP API can boot.
-if (!isCloudflareWorker() && !cloudinaryConfigured) {
+if (!isCloudflareWorker() && !cloudinaryConfigured && !isR2UploadEnabled()) {
   if (!fs.existsSync(uploadDir)) {
     fs.mkdirSync(uploadDir, { recursive: true });
   }
@@ -65,51 +68,13 @@ const allowedMimes = (env.UPLOAD_ALLOWED_TYPES || 'image/jpeg,image/png,image/we
 // content by checking magic bytes (file signatures). This prevents attackers
 // from uploading malicious files disguised as images.
 // =============================================================================
-const MAGIC_SIGNATURES: Record<string, { bytes: number[]; offset?: number }[]> = {
-  'image/jpeg': [
-    { bytes: [0xFF, 0xD8, 0xFF] }, // JPEG/JFIF
-  ],
-  'image/png': [
-    { bytes: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] }, // PNG
-  ],
-  'image/webp': [
-    { bytes: [0x52, 0x49, 0x46, 0x46], offset: 0 }, // RIFF header
-    // WebP also has WEBP at offset 8, but RIFF at 0 is sufficient for basic check
-  ],
-  'image/gif': [
-    { bytes: [0x47, 0x49, 0x46, 0x38, 0x37, 0x61] }, // GIF87a
-    { bytes: [0x47, 0x49, 0x46, 0x38, 0x39, 0x61] }, // GIF89a
-  ],
-};
+// Signatures live in lib/image-validation.ts (JPEG, PNG, WebP incl. 'WEBP' tag, GIF, AVIF).
 
 /**
  * Validates that the file buffer matches the expected magic bytes for its MIME type.
  * Returns true if the file content matches, false otherwise.
  */
-const validateMagicBytes = (buffer: Buffer, mimetype: string): boolean => {
-  const signatures = MAGIC_SIGNATURES[mimetype];
-  if (!signatures) {
-    // No signature defined for this type — fall back to MIME check only
-    // (this is less secure but maintains backward compatibility for edge cases)
-    return true;
-  }
-
-  for (const sig of signatures) {
-    const offset = sig.offset ?? 0;
-    if (buffer.length < offset + sig.bytes.length) continue;
-
-    let matches = true;
-    for (let i = 0; i < sig.bytes.length; i++) {
-      if (buffer[offset + i] !== sig.bytes[i]) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) return true;
-  }
-
-  return false;
-};
+const validateMagicBytes = (buffer: Buffer, mimetype: string): boolean => matchesDeclaredType(buffer, mimetype);
 
 const fileFilter = (_req: Request, file: Express.Multer.File, cb: FileFilterCallback): void => {
   if (allowedMimes.includes(file.mimetype)) {
@@ -122,7 +87,7 @@ const fileFilter = (_req: Request, file: Express.Multer.File, cb: FileFilterCall
 // ─── Storage strategy ────────────────────────────────────────────────────────
 // When Cloudinary is active we use memory storage, then upload the buffer
 // in the controller via uploadToCloudinary(). This avoids writing temp files.
-const storage = cloudinaryConfigured
+const storage = cloudinaryConfigured || isR2UploadEnabled()
   ? multer.memoryStorage()
   : multer.diskStorage({
       destination: (_req, _file, cb) => cb(null, uploadDir),

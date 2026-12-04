@@ -8,10 +8,9 @@
  * SECURITY FIX (HIGH-02): ADMIN_PASSWORD is REQUIRED - no hardcoded fallback.
  */
 
-import { PrismaClient, UserRole, AuthProvider, ProductStatus } from '@prisma/client';
+import { UserRole, AuthProvider, ProductStatus } from '../src/generated/prisma/client';
+import { prisma } from '../src/lib/prisma';
 import bcrypt from 'bcryptjs';
-
-const prisma = new PrismaClient();
 
 async function main() {
   console.log('🌱 Starting Prisma seeding...');
@@ -161,11 +160,16 @@ async function main() {
   ];
 
   for (const prod of productsData) {
-    const { images, stock, ...pData } = prod;
+    const { images, stock, categoryId, ...pData } = prod;
+    if (!categoryId) {
+      console.warn(`Skipping product ${pData.sku}: no categoryId`);
+      continue;
+    }
     await prisma.product.upsert({
       where: { sku: pData.sku },
       update: {
         ...pData,
+        category: { connect: { id: categoryId } },
         inventory: {
           upsert: {
             create: {
@@ -183,6 +187,7 @@ async function main() {
       },
       create: {
         ...pData,
+        category: { connect: { id: categoryId } },
         images: {
           create: images,
         },

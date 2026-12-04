@@ -9,6 +9,14 @@ import {
 import { productRepository } from '../repositories/product.repository';
 import { prisma } from '../lib/prisma';
 import { logError } from '../config/logger';
+import {
+  isR2UploadEnabled,
+  storeImageInR2,
+  deleteR2Image,
+  ImageValidationError,
+  UPLOAD_FOLDERS,
+  UploadFolder,
+} from '../lib/storage/image-storage';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -29,6 +37,10 @@ async function resolveUploadedFile(
   isPrimary: boolean,
   order: number
 ): Promise<ResolvedImage> {
+  if (isR2UploadEnabled()) {
+    const stored = await storeImageInR2(file.buffer, file.mimetype, 'products');
+    return { url: stored.url, publicId: stored.publicId, altEn, isPrimary, order };
+  }
   if (isCloudinaryEnabled()) {
     const result = await uploadToCloudinary(file);
     return { url: result.url, publicId: result.publicId, altEn, isPrimary, order };
@@ -37,6 +49,7 @@ async function resolveUploadedFile(
 }
 
 async function removeImageFromStorage(image: { url: string; publicId?: string | null }): Promise<void> {
+  if (await deleteR2Image(image).catch((err) => { logError('R2 delete failed', err); return true; })) return;
   if (isCloudinaryEnabled() && image.publicId) {
     await deleteFromCloudinary(image.publicId);
   } else {
@@ -46,7 +59,7 @@ async function removeImageFromStorage(image: { url: string; publicId?: string | 
 }
 
 function cleanupLocalFiles(files: Express.Multer.File[]): void {
-  if (!isCloudinaryEnabled()) {
+  if (!isCloudinaryEnabled() && !isR2UploadEnabled()) {
     files.forEach((f) => deleteLocalFile(f.filename));
   }
 }
@@ -120,7 +133,7 @@ export const uploadProductImages = async (req: Request, res: Response): Promise<
       success: true,
       message: `${files.length} image(s) uploaded`,
       data: newImages,
-      storage: isCloudinaryEnabled() ? 'cloudinary' : 'local',
+      storage: isR2UploadEnabled() ? 'r2' : isCloudinaryEnabled() ? 'cloudinary' : 'local',
     });
   } catch (err) {
     logError('uploadProductImages error', err);
@@ -286,5 +299,42 @@ export const uploadDirect = async (req: Request, res: Response): Promise<void> =
   } catch (err) {
     logError('uploadDirect error', err);
     res.status(500).json({ success: false, message: 'Direct upload failed' });
+  }
+};
+
+// ─── POST /api/upload/image?folder=products ──────────────────────────────────
+// Single image as the raw request body (Content-Type = image MIME type).
+// Works on Cloudflare Workers (no multer / disk). Stores in R2 when
+// STORAGE_PROVIDER=r2; returns 409 otherwise so the client keeps the
+// Cloudinary path during the migration.
+
+export const uploadImageRaw = async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (!isR2UploadEnabled()) {
+      res.status(409).json({ success: false, message: 'R2 uploads are not enabled' });
+      return;
+    }
+    const folder = String(req.query['folder'] ?? 'products') as UploadFolder;
+    if (!UPLOAD_FOLDERS.includes(folder)) {
+      res.status(400).json({ success: false, message: 'Invalid upload folder' });
+      return;
+    }
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      res.status(400).json({ success: false, message: 'No file uploaded' });
+      return;
+    }
+    const stored = await storeImageInR2(req.body, String(req.headers['content-type'] ?? ''), folder);
+    res.status(201).json({
+      success: true,
+      data: { url: stored.url, publicId: stored.publicId, bytes: stored.bytes, contentType: stored.contentType },
+      storage: 'r2',
+    });
+  } catch (err) {
+    if (err instanceof ImageValidationError) {
+      res.status(400).json({ success: false, message: err.message });
+      return;
+    }
+    logError('uploadImageRaw error', err);
+    res.status(500).json({ success: false, message: 'Upload failed' });
   }
 };

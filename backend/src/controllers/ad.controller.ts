@@ -7,6 +7,7 @@ import { Request, Response } from 'express';
 import { logError }           from '../config/logger';
 import { contentRepository }  from '../repositories/content.repository';
 import { deleteFromCloudinary } from '../middleware/upload.middleware';
+import { deleteR2Image } from '../lib/storage/image-storage';
 import type { AdPlacement }   from '../generated/prisma/client';
 
 // ─── Public ────────────────────────────────────────────────────────────────────
@@ -100,7 +101,9 @@ export const deleteAd = async (req: Request, res: Response): Promise<void> => {
     const existing = await contentRepository.findAdById(req.params['id']!);
     if (!existing) { res.status(404).json({ success: false, message: 'Ad not found' }); return; }
 
-    if (existing.publicId) {
+    if (await deleteR2Image({ url: existing.imageUrl, publicId: existing.publicId }).catch(() => true)) {
+      // R2 image removed (or delete failed and was logged by the client)
+    } else if (existing.publicId) {
       await deleteFromCloudinary(existing.publicId).catch(() => {});
     }
 

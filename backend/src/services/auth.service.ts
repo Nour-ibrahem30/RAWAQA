@@ -4,8 +4,6 @@
  * All DB access goes through userRepository (Prisma-backed).
  */
 import bcrypt from 'bcryptjs';
-import axios from 'axios';
-import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
 import {
@@ -17,7 +15,11 @@ import {
   IRefreshTokenPayload,
 } from '../utils/jwt';
 import { env } from '../config/env';
-import { logError, logInfo } from '../config/logger';
+import { verifyGoogleIdToken, GoogleIdTokenPayload } from '../lib/google-id-token';
+import { consumeGoogleChallenge } from './auth-challenge.service';
+import { generateNumericOtp, hashOtp, otpMatches } from '../lib/otp';
+import { logError, logInfo, logWarn } from '../config/logger';
+import { hashRefreshToken, verifyRefreshTokenHash } from '../lib/refresh-token-hash';
 import { userRepository } from '../repositories/user.repository';
 import { smsService }   from './sms.service';
 import { emailService } from './email.service';
@@ -73,7 +75,7 @@ export const registerUser = async (data: {
     authProvider: 'local' as any,
   });
 
-  logInfo('User registered successfully', { userId: user.id, email: user.email });
+  logInfo('User registered successfully', { userId: user.id });
   return user;
 };
 
@@ -107,7 +109,7 @@ export const loginUser = async (
 
   const tokens = await generateUserTokens(user, deviceInfo);
 
-  logInfo('User logged in successfully', { userId: user.id, email: user.email });
+  logInfo('User logged in successfully', { userId: user.id });
 
   return {
     user: {
@@ -122,99 +124,133 @@ export const loginUser = async (
 };
 
 // ---------------------------------------------------------------------------
-// Google Auth (4-attempt verification, identical logic)
+// Google Auth — verified ID token only
 // ---------------------------------------------------------------------------
-export const googleAuth = async (
+// The credential MUST be a Google ID token (JWT). It is verified cryptographically
+// (RS256 signature against Google's JWKS, issuer, audience = GOOGLE_CLIENT_ID,
+// expiry, email_verified === true) before any claim is trusted. There are no
+// fallbacks: access tokens, tokeninfo/userinfo lookups and unsigned decoding were
+// removed because they cannot prove the token was issued for this application.
+//
+// Replay / login-CSRF protection: the token must carry a `nonce` claim that was
+// issued by POST /auth/google/nonce to THIS browser (binding secret in an httpOnly
+// cookie). The challenge is consumed atomically, so each nonce works once.
+// Set GOOGLE_NONCE_REQUIRED=false only for a staged rollout (frontend first).
+export interface GoogleAuthOptions {
+  /** Browser binding secret from the rawaqa_g_bind cookie. */
+  bindingSecret?: string;
+}
+
+/** Sign-in found a local account that must be linked explicitly (F-07). */
+export class GoogleLinkRequiredError extends Error {
+  readonly code = 'GOOGLE_LINK_REQUIRED';
+  constructor(public readonly reason: string) {
+    super('An account with this email already exists. Sign in with your password, then link Google from your account.');
+    this.name = 'GoogleLinkRequiredError';
+  }
+}
+
+/**
+ * Google is authoritative for the address only for @gmail.com accounts, or
+ * Workspace accounts (hd present) with email_verified (Google: "Verify the
+ * Google ID token on your server side", Cases where Google is authoritative).
+ */
+export function isGoogleAuthoritative(payload: Pick<GoogleIdTokenPayload, 'email' | 'email_verified' | 'hd'>): boolean {
+  const email = (payload.email || '').toLowerCase();
+  if (payload.email_verified !== true) return false;
+  return email.endsWith('@gmail.com') || (typeof payload.hd === 'string' && payload.hd.length > 0);
+}
+
+export type GoogleLinkDecision =
+  | { action: 'link' }
+  | { action: 'link_and_reset' }
+  | { action: 'reject'; reason: string };
+
+/**
+ * Account-linking policy for a Google sign-in whose `sub` is unknown but whose
+ * email matches an existing account (F-07):
+ *  - account already linked to another Google subject -> reject (conflict)
+ *  - Google NOT authoritative for the address          -> reject; the owner
+ *    must sign in with the password and link explicitly
+ *  - authoritative + local email verified              -> link
+ *  - authoritative + local email NOT verified          -> link, clear the
+ *    local password and revoke its sessions (pre-account-takeover defense)
+ */
+export function decideGoogleLink(
+  existing: Pick<User, 'googleId' | 'isEmailVerified'>,
+  payload: Pick<GoogleIdTokenPayload, 'email' | 'email_verified' | 'hd' | 'sub'>
+): GoogleLinkDecision {
+  if (existing.googleId && existing.googleId !== payload.sub) return { action: 'reject', reason: 'linked_to_other_google_account' };
+  if (!isGoogleAuthoritative(payload)) return { action: 'reject', reason: 'google_not_authoritative_for_email' };
+  return existing.isEmailVerified ? { action: 'link' } : { action: 'link_and_reset' };
+}
+
+/**
+ * Explicit linking (F-07): the caller is already authenticated (password
+ * session) and presents a fresh, nonce-bound Google ID token.
+ */
+export const linkGoogleAccount = async (
+  userId: string,
   credential: string,
-  deviceInfo?: IDeviceInfo
-): Promise<IAuthResponse> => {
-  if (!credential) throw new Error('Google credential token is required');
-
-  let googlePayload: {
-    sub: string;
-    email: string;
-    email_verified?: string | boolean;
-    name?: string;
-    given_name?: string;
-    family_name?: string;
-    picture?: string;
-    aud?: string;
-  } | null = null;
-
-  // Attempt A: id_token
+  options: GoogleAuthOptions = {}
+): Promise<{ linked: true }> => {
+  const clientIds = (env.GOOGLE_CLIENT_ID || '').split(',').map((c) => c.trim()).filter(Boolean);
+  if (clientIds.length === 0) throw new Error('Google sign-in is not configured');
+  let payload: GoogleIdTokenPayload;
   try {
-    const res = await axios.get(
-      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`,
-      { timeout: 8000 }
-    );
-    if (res.data?.email) googlePayload = res.data;
-  } catch { /* try next */ }
-
-  // Attempt B: Bearer userinfo
-  if (!googlePayload) {
-    try {
-      const res = await axios.get('https://www.googleapis.com/oauth2/v3/userinfo', {
-        headers: { Authorization: `Bearer ${credential}` },
-        timeout: 8000,
-      });
-      if (res.data?.email) {
-        googlePayload = {
-          sub:            res.data.sub,
-          email:          res.data.email,
-          email_verified: res.data.email_verified,
-          name:           res.data.name,
-          given_name:     res.data.given_name,
-          family_name:    res.data.family_name,
-          picture:        res.data.picture,
-        };
-      }
-    } catch { /* try next */ }
+    payload = await verifyGoogleIdToken(credential, { clientIds });
+  } catch (err) {
+    logError('Google ID token verification failed (link)', new Error(err instanceof Error ? err.message : 'unknown'));
+    throw new Error('Invalid or expired Google token');
   }
-
-  // Attempt C: access_token
-  if (!googlePayload) {
-    try {
-      const res = await axios.get(
-        `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(credential)}`,
-        { timeout: 8000 }
-      );
-      if (res.data?.email) {
-        googlePayload = {
-          sub:            res.data.sub || res.data.user_id,
-          email:          res.data.email,
-          email_verified: res.data.verified_email,
-        };
-      }
-    } catch { /* try next */ }
-  }
-
-  // Attempt D: JWT decode fallback
-  if (!googlePayload && credential.split('.').length === 3) {
-    try {
-      const decoded: any = jwt.decode(credential);
-      if (
-        decoded?.email &&
-        (decoded.iss === 'accounts.google.com' || decoded.iss === 'https://accounts.google.com')
-      ) {
-        googlePayload = {
-          sub:            decoded.sub,
-          email:          decoded.email,
-          email_verified: decoded.email_verified,
-          name:           decoded.name,
-          given_name:     decoded.given_name,
-          family_name:    decoded.family_name,
-          picture:        decoded.picture,
-          aud:            decoded.aud,
-        };
-      }
-    } catch (err: any) {
-      logError('JWT fallback decode failed', err?.message);
+  if (env.GOOGLE_NONCE_REQUIRED) {
+    if (!payload.nonce || !(await consumeGoogleChallenge(payload.nonce, options.bindingSecret || ''))) {
+      throw new Error('Invalid or expired Google token');
     }
   }
+  const other = await userRepository.findByGoogleId(payload.sub);
+  if (other && other.id !== userId) throw new Error('Invalid Google account: conflict with an existing account');
+  if (other && other.id === userId) return { linked: true };
+  const linked = await userRepository.linkGoogleIdentity(userId, payload.sub, { clearPassword: false });
+  if (!linked) throw new Error('Invalid Google account: conflict with an existing account');
+  logInfo('Google identity linked explicitly', { userId });
+  return { linked: true };
+};
 
-  if (!googlePayload?.email) {
-    logError('Google token verification completely failed', new Error('Unable to verify credential'));
+export const googleAuth = async (
+  credential: string,
+  deviceInfo?: IDeviceInfo,
+  options: GoogleAuthOptions = {}
+): Promise<IAuthResponse> => {
+  if (!credential || typeof credential !== 'string') {
+    throw new Error('Google credential token is required');
+  }
+
+  const clientIds = (env.GOOGLE_CLIENT_ID || '').split(',').map((c) => c.trim()).filter(Boolean);
+  if (clientIds.length === 0) {
+    logError('Google sign-in rejected: GOOGLE_CLIENT_ID is not configured', new Error('GOOGLE_CLIENT_ID missing'));
+    throw new Error('Google sign-in is not configured');
+  }
+
+  let googlePayload: GoogleIdTokenPayload;
+  try {
+    googlePayload = await verifyGoogleIdToken(credential, { clientIds });
+  } catch (err) {
+    // Log the reason only. Never log the credential.
+    logError('Google ID token verification failed', new Error(err instanceof Error ? err.message : 'unknown'));
     throw new Error('Invalid or expired Google token');
+  }
+
+  if (env.GOOGLE_NONCE_REQUIRED) {
+    if (!googlePayload.nonce) {
+      logError('Google sign-in rejected: token has no nonce', new Error('nonce missing'));
+      throw new Error('Invalid or expired Google token');
+    }
+    const consumed = await consumeGoogleChallenge(googlePayload.nonce, options.bindingSecret || '');
+    if (!consumed) {
+      logError('Google sign-in rejected: nonce unknown, expired, reused or bound to another browser', new Error('challenge rejected'));
+      throw new Error('Invalid or expired Google token');
+    }
   }
 
   const email     = googlePayload.email.toLowerCase().trim();
@@ -224,35 +260,65 @@ export const googleAuth = async (
     (googlePayload.name ? googlePayload.name.split(' ').slice(1).join(' ') : '') ||
     'Customer';
 
-  // Find or create user — check googleId first, then email
+  // The Google subject (`sub`) is the provider identity. Email is only used to
+  // decide whether an EXISTING local account may be linked (F-07).
   let user = await userRepository.findByGoogleId(googleId);
-  if (!user) user = await userRepository.findByEmail(email);
 
-  if (user) {
-    if (!user.isActive) throw new Error('Account is deactivated');
-    const updates: any = { lastLoginAt: new Date() };
-    if (!user.googleId)        updates.googleId      = googleId;
-    if (!user.isEmailVerified) updates.isEmailVerified = true;
-    user = await userRepository.update(user.id, updates);
-  } else {
-    const hashedPass = undefined; // Google auth — no password
-    void hashedPass;
-    user = await userRepository.create({
-      email,
-      googleId,
-      authProvider:    'google' as any,
-      firstName,
-      lastName,
-      isEmailVerified: true,
-      role:            'customer' as any,
-      isActive:        true,
-    } as any);
-    await userRepository.update(user.id, { lastLoginAt: new Date() });
-    logInfo('New user registered via Google Auth', { userId: user.id, email });
+  if (!user) {
+    const byEmail = await userRepository.findByEmail(email);
+    if (byEmail) {
+      const decision = decideGoogleLink(byEmail, googlePayload);
+      if (decision.action === 'reject') {
+        logWarn('Google sign-in did not link an existing account', { userId: byEmail.id, reason: decision.reason });
+        if (decision.reason === 'linked_to_other_google_account') {
+          throw new Error('Invalid Google account: conflict with an existing account');
+        }
+        throw new GoogleLinkRequiredError(decision.reason);
+      }
+      if (!byEmail.isActive) throw new Error('Account is deactivated');
+      const linked = await userRepository.linkGoogleIdentity(byEmail.id, googleId, {
+        // Claiming an UNVERIFIED local account: whoever set its password never
+        // proved the mailbox, so drop that password and every session.
+        clearPassword: decision.action === 'link_and_reset',
+      });
+      if (!linked) {
+        logError('Google account conflict', new Error('account already linked to a Google identity'), { userId: byEmail.id });
+        throw new Error('Invalid Google account: conflict with an existing account');
+      }
+      if (decision.action === 'link_and_reset') {
+        await userRepository.revokeAllUserSessions(byEmail.id);
+      }
+      logInfo('Google identity linked to existing account', { userId: byEmail.id, mode: decision.action });
+      user = await userRepository.findById(byEmail.id);
+      if (!user) throw new Error('User not found or inactive');
+    } else {
+      try {
+        user = await userRepository.create({
+          email,
+          googleId,
+          authProvider:    'google' as any,
+          firstName,
+          lastName,
+          isEmailVerified: true,
+          role:            'customer' as any,
+          isActive:        true,
+        } as any);
+        logInfo('New user registered via Google Auth', { userId: user.id });
+      } catch (err) {
+        // Concurrent first sign-in for the same Google account (unique email /
+        // googleId): the other request created it; use that row.
+        if ((err as { code?: string })?.code !== 'P2002') throw err;
+        user = await userRepository.findByGoogleId(googleId);
+        if (!user) throw new Error('Invalid Google account: conflict with an existing account');
+      }
+    }
   }
 
+  if (!user.isActive) throw new Error('Account is deactivated');
+  user = await userRepository.update(user.id, { lastLoginAt: new Date() });
+
   const tokens = await generateUserTokens(user, deviceInfo);
-  logInfo('User logged in via Google Auth', { userId: user.id, email: user.email });
+  logInfo('User logged in via Google Auth', { userId: user.id });
 
   return {
     user: {
@@ -265,7 +331,6 @@ export const googleAuth = async (
     ...tokens,
   };
 };
-
 // ---------------------------------------------------------------------------
 // Token generation
 // ---------------------------------------------------------------------------
@@ -280,7 +345,7 @@ export const generateUserTokens = async (
     sessionId,
   };
   const refreshToken = generateRefreshToken(refreshTokenPayload);
-  const tokenHash    = await bcrypt.hash(refreshToken, 10);
+  const tokenHash    = hashRefreshToken(refreshToken);
 
   const expiresAt = new Date(Date.now() + getRefreshTokenExpiryMs());
   await userRepository.createRefreshSession({
@@ -321,7 +386,7 @@ export const refreshTokens = async (
   const isSessionValid = !session.revoked && session.expiresAt > new Date();
   if (!isSessionValid) throw new Error('Session is invalid or expired');
 
-  const isTokenValid = await bcrypt.compare(oldRefreshToken, session.tokenHash);
+  const isTokenValid = await verifyRefreshTokenHash(oldRefreshToken, session.tokenHash);
   if (!isTokenValid) {
     // Possible replay attack — revoke session immediately
     await userRepository.revokeRefreshSession(decoded.sessionId);
@@ -339,14 +404,21 @@ export const refreshTokens = async (
     userId:    user.id,
     sessionId: session.sessionId,
   });
-  const newTokenHash = await bcrypt.hash(newRefreshToken, 10);
+  const newTokenHash = hashRefreshToken(newRefreshToken);
 
-  // Rotate token hash in-place (same session, new hash)
-  await userRepository.updateRefreshSession(session.sessionId, {
+  // Rotate token hash in-place (same session, new hash). Compare-and-swap on the
+  // hash we just verified: if a concurrent refresh rotated it first, this
+  // request loses and must not mint a second valid token pair (NEW-01).
+  const rotated = await userRepository.rotateRefreshSession(session.sessionId, session.tokenHash, {
+    // NEW-03: RefreshSession has no lastUsedAt column (Prisma rejected the
+    // update at runtime, so every refresh failed); updatedAt records last use.
     tokenHash:  newTokenHash,
-    lastUsedAt: new Date(),
     ...(deviceInfo ? { deviceInfo } : {}),
   });
+  if (!rotated) {
+    logWarn('Refresh token rotation lost a concurrent race', { userId: user.id, sessionId: session.sessionId });
+    throw new Error('Invalid refresh token - already rotated');
+  }
 
   const accessToken = generateAccessToken({
     userId:    user.id,
@@ -384,24 +456,36 @@ export const getUserActiveSessions = async (userId: string): Promise<RefreshSess
 // ---------------------------------------------------------------------------
 // OTP utilities
 // ---------------------------------------------------------------------------
-const generateOtpCode = (): string =>
-  Math.floor(100000 + Math.random() * 900000).toString();
-
-const hashOtp = (code: string): string =>
-  crypto.createHash('sha256').update(code).digest('hex');
-
+// Codes: crypto.getRandomValues (lib/otp.ts). Storage: HMAC keyed with a server
+// secret. Single use is enforced atomically in the database.
 const OTP_TTL_MINUTES = 5;
+const OTP_MAX_ATTEMPTS = 5;
+export const OTP_RESEND_COOLDOWN_SECONDS = 60;
+
+const otpSecret = (): string => env.OTP_HASH_SECRET || env.JWT_REFRESH_SECRET;
+
+export class OtpCooldownError extends Error {
+  constructor() {
+    super('Please wait before requesting a new code.');
+    this.name = 'OtpCooldownError';
+  }
+}
 
 const sendOtp = async (userId: string, phone: string, purpose: OtpPurpose): Promise<void> => {
+  const latest = await userRepository.findLatestOtpToken(userId, purpose);
+  if (latest && Date.now() - latest.createdAt.getTime() < OTP_RESEND_COOLDOWN_SECONDS * 1000) {
+    throw new OtpCooldownError();
+  }
+
   // Invalidate previous unused OTPs for this user+purpose
   await userRepository.deleteOtpTokens(userId, purpose);
 
-  const code      = generateOtpCode();
+  const code      = generateNumericOtp();
   const expiresAt = new Date(Date.now() + OTP_TTL_MINUTES * 60 * 1000);
 
   await userRepository.createOtpToken({
     userId,
-    code:    hashOtp(code),
+    code:    hashOtp(code, otpSecret()),
     purpose,
     phone,
     expiresAt,
@@ -418,12 +502,15 @@ const verifyOtpToken = async (
   const token = await userRepository.findValidOtpToken({ userId, purpose });
   if (!token) throw new Error('OTP not found or expired. Request a new one.');
 
+  // Atomic increment first, so parallel guesses all count against the limit.
   const updated = await userRepository.incrementOtpAttempts(token.id);
-  if (updated.attempts > 5) throw new Error('Too many wrong attempts. Request a new OTP.');
+  if (updated.attempts > OTP_MAX_ATTEMPTS) throw new Error('Too many wrong attempts. Request a new OTP.');
 
-  if (token.code !== hashOtp(code)) throw new Error('Invalid OTP code.');
+  if (!otpMatches(String(code ?? ''), token.code, otpSecret())) throw new Error('Invalid OTP code.');
 
-  await userRepository.markOtpUsed(token.id);
+  // Exactly one concurrent verification of a correct code can succeed.
+  const consumed = await userRepository.consumeOtpToken(token.id);
+  if (!consumed) throw new Error('OTP not found or expired. Request a new one.');
   return token;
 };
 
@@ -434,7 +521,13 @@ export const forgotPassword = async (phone: string): Promise<void> => {
   const user = await userRepository.findByPhone(phone);
   if (!user || !user.isActive) return; // silently succeed — prevent enumeration
 
-  await sendOtp(user.id, phone, OtpPurpose.password_reset);
+  try {
+    await sendOtp(user.id, phone, OtpPurpose.password_reset);
+  } catch (err) {
+    // Same response as for unknown numbers, so the cooldown does not reveal accounts.
+    if (err instanceof OtpCooldownError) return;
+    throw err;
+  }
 };
 
 export const resetPassword = async (
@@ -543,7 +636,7 @@ export const sendEmailVerification = async (userId: string): Promise<void> => {
     verifyUrl,
   });
 
-  logInfo('Email verification sent', { userId, email: user.email });
+  logInfo('Email verification sent', { userId });
 };
 
 export const verifyEmailToken = async (rawToken: string): Promise<User> => {
@@ -552,12 +645,15 @@ export const verifyEmailToken = async (rawToken: string): Promise<User> => {
   const token = await userRepository.findOtpByCode(hashedToken, OtpPurpose.email_verify);
   if (!token) throw new Error('Verification link is invalid or has expired.');
 
-  await userRepository.markOtpUsed(token.id);
+  // Atomic single use (two parallel clicks cannot both succeed)
+  if (!(await userRepository.consumeOtpToken(token.id))) {
+    throw new Error('Verification link is invalid or has expired.');
+  }
 
   const user = await userRepository.update(token.userId, { isEmailVerified: true });
   if (!user) throw new Error('User not found.');
 
-  logInfo('Email verified', { userId: user.id, email: user.email });
+  logInfo('Email verified', { userId: user.id });
   return user;
 };
 

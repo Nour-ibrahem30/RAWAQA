@@ -153,7 +153,7 @@ export const cancel = async (req: Request, res: Response): Promise<void> => {
     }
     // ────────────────────────────────────────────────────────────────────────
 
-    const order = await cancelOrder(orderId, reason);
+    const order = await cancelOrder(orderId, reason, { id: req.user?.userId ?? null, role: req.user?.role ?? 'customer' });
 
     res.status(200).json({
       success: true,
@@ -163,7 +163,7 @@ export const cancel = async (req: Request, res: Response): Promise<void> => {
   } catch (error) {
     logError('Cancel order error', error);
 
-    if (error instanceof Error && error.message.includes('Cannot cancel')) {
+    if (error instanceof Error && (error.message.includes('Cannot cancel') || error.message.includes('Cannot transition'))) {
       res.status(400).json({
         success: false,
         error: 'Bad Request',
@@ -200,7 +200,7 @@ export const confirmDeliveryHandler = async (
       return;
     }
 
-    const order = await confirmDelivery(orderId);
+    const order = await confirmDelivery(orderId, { id: req.user?.userId ?? null, role: req.user?.role ?? 'admin' });
 
     res.status(200).json({
       success: true,
@@ -212,7 +212,8 @@ export const confirmDeliveryHandler = async (
 
     if (
       error instanceof Error &&
-      (error.message.includes('not found') || error.message.includes('Only shipped'))
+      (error.message.includes('not found') || error.message.includes('Only shipped') ||
+        error.message.includes('Cannot transition') || error.message.includes('Inventory inconsistent'))
     ) {
       res.status(400).json({
         success: false,

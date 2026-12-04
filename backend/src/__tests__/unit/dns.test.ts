@@ -121,60 +121,86 @@ describe('Scoped MongoDB DNS Resilience & Fallback Module', () => {
     });
   });
 
-  // ─── Test 5: Fallback Resolution on EAI_AGAIN ────────────────────────────────
-  describe('Fallback Resolution for MongoDB Host', () => {
-    it('successfully resolves MongoDB host via fallback when enabled and system DNS fails', (done) => {
-      configureDns({
-        strategy: 'fallback',
-        fallbackEnabled: true,
-        fallbackServers: ['1.1.1.1', '8.8.8.8'],
-        mongoHosts: [MONGO_HOST],
+// ─── Test 5: Fallback Resolution (deterministic, no network) ───────────────
+  // F-22: these three tests used to resolve a real MongoDB Atlas host that no
+  // longer exists (the stack moved to Neon), so they failed with ENOTFOUND on
+  // every run. The module itself is still live (server.ts imports it and it
+  // allowlists the DATABASE_URL hosts). The system resolver and dns.Resolver
+  // are now stubbed BEFORE the module captures them, so the same behaviour
+  // (system failure -> fallback recovery, promises parity, family/all) is
+  // verified without network access.
+  describe('Fallback Resolution for an allowlisted database host (stubbed resolvers)', () => {
+    const DB_HOST = 'ep-example-123456.eu-central-1.aws.neon.tech';
+
+    const loadWithStubs = () => {
+      const realDns = jest.requireActual('dns');
+      const systemLookup = jest.fn((_h: string, _o: any, cb: any) => {
+        const err: any = new Error('getaddrinfo EAI_AGAIN');
+        err.code = 'EAI_AGAIN';
+        (typeof _o === 'function' ? _o : cb)(err);
       });
+      const resolve4 = jest.fn((_h: string, cb: any) => cb(null, ['203.0.113.10', '203.0.113.11']));
+      const resolve6 = jest.fn((_h: string, cb: any) => cb(null, ['2001:db8::1']));
+      class FakeResolver { setServers() { /* no-op */ } resolve4 = resolve4; resolve6 = resolve6; }
+      const savedLookup = realDns.lookup;
+      const savedResolver = realDns.Resolver;
+      let mod: any;
+      realDns.lookup = systemLookup;
+      realDns.Resolver = FakeResolver;
+      jest.isolateModules(() => {
+        mod = require('../../config/dns');
+      });
+      const restore = () => {
+        mod.restoreOriginalDns();
+        realDns.lookup = savedLookup;
+        realDns.Resolver = savedResolver;
+      };
+      mod.configureDns({ strategy: 'fallback', fallbackEnabled: true, fallbackServers: ['1.1.1.1'], mongoHosts: [DB_HOST] });
+      return { mod, realDns, resolve4, restore };
+    };
 
-      // The real Atlas host resolves via public DNS 1.1.1.1 / 8.8.8.8
-      dns.lookup(MONGO_HOST, (err, address, family) => {
-        expect(err).toBeNull();
-        expect(address).toBeTruthy();
-        expect(family).toBe(4);
-
-        const diag = getDnsDiagnostic();
-        expect(diag.metrics.systemLookups).toBeGreaterThanOrEqual(1);
-        done();
+    it('recovers via the fallback resolver when the system resolver fails', (done) => {
+      const { mod, realDns, resolve4, restore } = loadWithStubs();
+      realDns.lookup(DB_HOST, (err: any, address: any, family: any) => {
+        try {
+          expect(err).toBeNull();
+          expect(address).toBe('203.0.113.10');
+          expect(family).toBe(4);
+          expect(resolve4).toHaveBeenCalled();
+          expect(mod.getDnsDiagnostic().metrics.fallbackRecoveries).toBeGreaterThanOrEqual(1);
+          done();
+        } catch (e) {
+          done(e);
+        } finally {
+          restore();
+        }
       });
     });
 
-    it('supports dns.promises.lookup API with exact parity', async () => {
-      configureDns({
-        strategy: 'fallback',
-        fallbackEnabled: true,
-        fallbackServers: ['1.1.1.1', '8.8.8.8'],
-        mongoHosts: [MONGO_HOST],
-      });
-
-      const single = await dns.promises.lookup(MONGO_HOST);
-      expect(single.address).toBeTruthy();
-      expect(single.family).toBe(4);
-
-      const all = await dns.promises.lookup(MONGO_HOST, { all: true });
-      expect(Array.isArray(all)).toBe(true);
-      expect(all.length).toBeGreaterThan(0);
-      expect(all[0]?.address).toBe(single.address);
+    it('supports dns.promises.lookup with exact parity (single and all)', async () => {
+      const { realDns, restore } = loadWithStubs();
+      try {
+        const single = await realDns.promises.lookup(DB_HOST);
+        expect(single).toEqual({ address: '203.0.113.10', family: 4 });
+        const all = await realDns.promises.lookup(DB_HOST, { all: true });
+        expect(all).toEqual([{ address: '203.0.113.10', family: 4 }, { address: '203.0.113.11', family: 4 }]);
+      } finally {
+        restore();
+      }
     });
 
-    it('supports options with family=4 and all=true via callback', (done) => {
-      configureDns({
-        strategy: 'fallback',
-        fallbackEnabled: true,
-        fallbackServers: ['1.1.1.1', '8.8.8.8'],
-        mongoHosts: [MONGO_HOST],
-      });
-
-      dns.lookup(MONGO_HOST, { family: 4, all: true }, (err, addresses: any) => {
-        expect(err).toBeNull();
-        expect(Array.isArray(addresses)).toBe(true);
-        expect(addresses.length).toBeGreaterThan(0);
-        expect(addresses[0].family).toBe(4);
-        done();
+    it('honours family=6 and all=true via callback', (done) => {
+      const { realDns, restore } = loadWithStubs();
+      realDns.lookup(DB_HOST, { family: 6, all: true }, (err: any, addresses: any) => {
+        try {
+          expect(err).toBeNull();
+          expect(addresses).toEqual([{ address: '2001:db8::1', family: 6 }]);
+          done();
+        } catch (e) {
+          done(e);
+        } finally {
+          restore();
+        }
       });
     });
   });

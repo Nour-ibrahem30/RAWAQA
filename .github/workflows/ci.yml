@@ -1,0 +1,114 @@
+# CI (F-23): validation only. No deployment, no production credentials, no secrets.
+# Third-party actions are pinned to commit SHAs (tag in the trailing comment).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, refactor/postgresql-prisma]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (typecheck, lint, unit, integration, migrations, worker bundles)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        # Disposable database for integration tests and migration validation.
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: rawaqa_ci
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      RAWAQA_SKIP_DOTENV: '1'
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rawaqa_ci
+      DATABASE_URL_TEST: postgresql://postgres:postgres@localhost:5432/rawaqa_ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - run: npm ci
+      - name: Generate Prisma client
+        run: node node_modules/prisma/build/index.js generate
+      - name: Typecheck
+        run: npx tsc --noEmit
+      - name: Lint
+        run: npx eslint src
+      - name: Unit tests (offline, mocked providers)
+        run: npx jest --runInBand --selectProjects unit
+
+      - name: Apply migration history to the disposable CI database
+        run: node node_modules/prisma/build/index.js migrate deploy
+      - name: Schema drift check (migrations vs schema.prisma)
+        # The only accepted difference is the legacy products."color" column,
+        # which is kept on purpose (non-destructive reconciliation, F-21).
+        run: |
+          node node_modules/prisma/build/index.js migrate diff \
+            --from-config-datasource --to-schema prisma/schema.prisma --script > drift.sql
+          cat drift.sql
+          if grep -Ev '^\s*$|^--' drift.sql | grep -Fxv 'ALTER TABLE "products" DROP COLUMN "color";' | grep -q .; then
+            echo "::error::Unexpected schema drift between migrations and schema.prisma"; exit 1
+          fi
+      - name: Integration tests (real PostgreSQL)
+        run: npx jest --runInBand --selectProjects integration
+
+      - name: Worker bundles (wrangler dry-run, no deploy)
+        run: |
+          npm run cf:check
+          npm run cf:jobs:check
+
+      - name: Dependency audit (production deps; fails on critical)
+        # Documented high-severity exceptions: docs/security/dependency-exceptions.md
+        run: npm audit --omit=dev --audit-level=critical
+
+  frontend:
+    name: Frontend (typecheck, lint, unit, production build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      # Public, non-secret placeholders so the build can run without Vercel env.
+      NEXT_PUBLIC_API_URL: https://api.example.invalid/api
+      NEXT_PUBLIC_SITE_URL: https://example.invalid
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - name: Typecheck
+        run: npx tsc --noEmit
+      - name: Lint
+        run: npx eslint src --ext .ts,.tsx
+        env:
+          ESLINT_USE_FLAT_CONFIG: 'false'
+      - name: Unit tests
+        run: npx vitest run
+      - name: Production build
+        run: npx next build
+      - name: Dependency audit (production deps; fails on critical)
+        run: npm audit --omit=dev --audit-level=critical

@@ -158,7 +158,7 @@ const startServer = async () => {
   };
 
   // Launch DB connection in background without blocking port listener
-  initDbAndWorkers();
+  initDbAndWorkers().catch((err) => logError('Background DB/worker initialisation failed', err));
 
   // Graceful Shutdown Handlers
   const gracefulShutdown = async (signal: string) => {
@@ -269,7 +269,10 @@ const startServer = async () => {
 
 // Start the server (only when not running under unit/integration test runner)
 if (process.env.NODE_ENV !== 'test') {
-  startServer();
+  startServer().catch((err) => {
+    logError('Server failed to start', err);
+    process.exit(1);
+  });
 }
 
 // Export app for testing (unchanged surface)

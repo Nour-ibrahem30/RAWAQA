@@ -1,0 +1,124 @@
+# =============================================================================
+# wrangler.jobs.toml — Dedicated background-jobs Worker for RAWAQA
+# =============================================================================
+# Separate from the HTTP API Worker (wrangler.toml). It has no HTTP routes.
+#   - Cron Triggers: outbox dispatch, order expiry, reconciliation, maintenance
+#   - Queue producer: JOBS_QUEUE (dispatcher publishes outbox pointers)
+#   - Queue consumers: rawaqa-jobs (main) and rawaqa-jobs-dlq (dead letters)
+#
+# Create the queues once per Cloudflare account before the first deploy:
+#   npx wrangler queues create rawaqa-jobs
+#   npx wrangler queues create rawaqa-jobs-dlq
+#   (staging: rawaqa-jobs-staging, rawaqa-jobs-dlq-staging)
+#
+# Secrets (same values as the API Worker; set with
+#   npx wrangler secret put <NAME> --config wrangler.jobs.toml [--env staging]):
+#   DATABASE_URL, JWT_ACCESS_SECRET, JWT_REFRESH_SECRET,
+#   SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS, SMTP_FROM,
+#   VONAGE_API_KEY, VONAGE_API_SECRET, VONAGE_FROM_NUMBER (only if SMS is enabled),
+#   ODOO_URL, ODOO_DB, ODOO_USERNAME, ODOO_PASSWORD (only if Odoo is enabled)
+#
+# Deploy (needs approval):  npm run cf:jobs:deploy
+# Validate config offline:  npm run cf:jobs:check
+# =============================================================================
+name = "rawaqa-jobs"
+main = "dist-jobs/jobs-worker.mjs"
+compatibility_date = "2026-09-01"
+compatibility_flags = ["nodejs_compat", "new_module_registry"]
+
+[build]
+command = "npm run cf:bundle"
+
+[[rules]]
+type = "CompiledWasm"
+globs = ["**/*.wasm"]
+
+[observability]
+enabled = true
+
+[triggers]
+# Must match CRONS in src/jobs/scheduled.ts
+crons = ["* * * * *", "*/30 * * * *", "0 2 * * *", "30 3 * * *"]
+
+[vars]
+NODE_ENV = "production"
+# F-13: dispatch stays OFF until the outbox backlog report has been reviewed.
+# To activate: set OUTBOX_DISPATCH_NOT_BEFORE (ISO time; older events are never
+# dispatched) and JOBS_DISPATCH_ENABLED = "true". See docs/architecture/background-jobs.md.
+JOBS_DISPATCH_ENABLED = "false"
+LOG_LEVEL = "info"
+LOG_FILE_ENABLED = "false"
+# The Node schedulers are never started in this Worker.
+ENABLE_WORKERS = "false"
+JOBS_DLQ_NAME = "rawaqa-jobs-dlq"
+CLIENT_URL = "https://rawaqa-ruby.vercel.app"
+CLIENT_URL_AR = "https://rawaqa-ruby.vercel.app/ar"
+CLIENT_URL_EN = "https://rawaqa-ruby.vercel.app/en"
+SMS_ENABLED = "false"
+SMS_PROVIDER = "mock"
+ODOO_SYNC_ENABLED = "false"
+RECONCILIATION_ENABLED = "false"
+KASHIER_SESSION_TIMEOUT_MINUTES = "30"
+ORDER_AUTO_CANCEL_UNPAID_HOURS = "24"
+
+[[queues.producers]]
+binding = "JOBS_QUEUE"
+queue = "rawaqa-jobs"
+
+[[queues.consumers]]
+queue = "rawaqa-jobs"
+max_batch_size = 10
+max_batch_timeout = 5
+# 1 delivery + 4 retries = 5 attempts, equal to outbox_events.maxRetries (default 5).
+max_retries = 4
+dead_letter_queue = "rawaqa-jobs-dlq"
+
+[[queues.consumers]]
+queue = "rawaqa-jobs-dlq"
+max_batch_size = 10
+max_batch_timeout = 30
+max_retries = 2
+
+# -----------------------------------------------------------------------------
+# Staging: separate queues so staging never consumes production events.
+#   npx wrangler deploy --no-bundle --config wrangler.jobs.toml --env staging
+# -----------------------------------------------------------------------------
+[env.staging]
+name = "rawaqa-jobs-staging"
+
+[env.staging.triggers]
+crons = ["* * * * *", "*/30 * * * *", "0 2 * * *", "30 3 * * *"]
+
+[env.staging.vars]
+NODE_ENV = "production"
+# F-13: dispatch stays OFF until the outbox backlog report has been reviewed.
+# To activate: set OUTBOX_DISPATCH_NOT_BEFORE (ISO time; older events are never
+# dispatched) and JOBS_DISPATCH_ENABLED = "true". See docs/architecture/background-jobs.md.
+JOBS_DISPATCH_ENABLED = "false"
+LOG_LEVEL = "info"
+LOG_FILE_ENABLED = "false"
+ENABLE_WORKERS = "false"
+JOBS_DLQ_NAME = "rawaqa-jobs-dlq-staging"
+SMS_ENABLED = "false"
+SMS_PROVIDER = "mock"
+ODOO_SYNC_ENABLED = "false"
+RECONCILIATION_ENABLED = "false"
+KASHIER_SESSION_TIMEOUT_MINUTES = "30"
+ORDER_AUTO_CANCEL_UNPAID_HOURS = "24"
+
+[[env.staging.queues.producers]]
+binding = "JOBS_QUEUE"
+queue = "rawaqa-jobs-staging"
+
+[[env.staging.queues.consumers]]
+queue = "rawaqa-jobs-staging"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 4
+dead_letter_queue = "rawaqa-jobs-dlq-staging"
+
+[[env.staging.queues.consumers]]
+queue = "rawaqa-jobs-dlq-staging"
+max_batch_size = 10
+max_batch_timeout = 30
+max_retries = 2

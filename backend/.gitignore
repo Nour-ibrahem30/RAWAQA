@@ -65,6 +65,8 @@ mongo-backup-*.json
 .dev.vars
 .dev.vars.*
 dist-worker/
+dist-jobs/
+migration-state/
 .wrangler/
 cf-dev*.log
 cf-probe*.log

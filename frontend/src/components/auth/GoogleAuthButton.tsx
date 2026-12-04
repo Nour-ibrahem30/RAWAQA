@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '@/context/AuthContext';
 import { authApi } from '@/lib/api';
@@ -23,9 +23,11 @@ interface GoogleAuthButtonProps {
   locale: string;
   onSuccess?: () => void;
   onError?: (msg: string) => void;
+  /** 'link': attach Google to the signed-in account (F-07 explicit linking). */
+  mode?: 'signin' | 'link';
 }
 
-export default function GoogleAuthButton({ locale, onSuccess, onError }: GoogleAuthButtonProps) {
+export default function GoogleAuthButton({ locale, onSuccess, onError, mode = 'signin' }: GoogleAuthButtonProps) {
   const router = useRouter();
   const { login } = useAuth();
   const [loading, setLoading] = useState(false);
@@ -35,35 +37,95 @@ export default function GoogleAuthButton({ locale, onSuccess, onError }: GoogleA
 
   const clientId = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || '';
 
+  // A fresh single-use nonce is issued by the backend for every sign-in attempt.
+  // The backend also sets an httpOnly binding cookie, so the resulting Google ID
+  // token can only be redeemed by this browser, once (replay + login-CSRF protection).
+  const nonceRef = useRef<string | null>(null);
+  // Tab-scoped copy of the binding secret: survives the OAuth redirect, is not
+  // shared with other tabs, and is cleared after one attempt.
+  const BINDING_KEY = 'rawaqa_g_bind';
+
+  // F-26: GIS `initialize` must be called once (the last call wins). We call it
+  // once per nonce: a nonce is reused across clicks until an attempt consumes
+  // it or it is about to expire, and only then is GIS re-initialized.
+  const nonceExpiresAtRef = useRef<number>(0);
+  const gisInitializedForRef = useRef<string | null>(null);
+  const callbackRef = useRef<(r: { credential: string }) => void>(() => undefined);
+
+  const fetchNonce = useCallback(async (): Promise<string> => {
+    const res = await authApi.googleNonce();
+    const nonce = res.data?.nonce;
+    if (!nonce) throw new Error('Missing sign-in nonce');
+    if (res.data?.binding) sessionStorage.setItem(BINDING_KEY, res.data.binding);
+    nonceRef.current = nonce;
+    nonceExpiresAtRef.current = res.data?.expiresAt ? Date.parse(res.data.expiresAt) : Date.now() + 4 * 60_000;
+    return nonce;
+  }, []);
+
+  /** Current usable nonce, fetching (and initializing GIS) only when needed. */
+  const ensureNonce = useCallback(async (): Promise<string> => {
+    const fresh = nonceRef.current && nonceExpiresAtRef.current - Date.now() > 30_000;
+    const nonce = fresh ? (nonceRef.current as string) : await fetchNonce();
+    if (window.google?.accounts?.id && gisInitializedForRef.current !== nonce) {
+      window.google.accounts.id.initialize({
+        client_id: clientId,
+        callback: (r: { credential: string }) => callbackRef.current(r),
+        nonce,
+        auto_select: false,
+        cancel_on_tap_outside: true,
+      });
+      gisInitializedForRef.current = nonce;
+    }
+    return nonce;
+  }, [clientId, fetchNonce]);
+
   const handleCredentialResponse = useCallback(
     async (response: { credential: string }) => {
       if (!response?.credential) return;
       setLoading(true);
       setLocalError(null);
       try {
-        const res = await authApi.googleAuth(response.credential);
-        const { accessToken, refreshToken, user } = res.data;
-        login(accessToken, refreshToken, user as any);
+        const binding = sessionStorage.getItem(BINDING_KEY) || undefined;
+        sessionStorage.removeItem(BINDING_KEY); // single use
+        if (mode === 'link') {
+          await authApi.googleLink(response.credential, binding);
+          if (onSuccess) onSuccess();
+          return;
+        }
+        const res = await authApi.googleAuth(response.credential, binding);
+        const { accessToken, user } = res.data;
+        login(accessToken, undefined, user as any);
         if (onSuccess) {
           onSuccess();
         } else {
           router.push(`/${locale}`);
         }
       } catch (err: any) {
-        const msg =
-          err.response?.data?.message ||
-          err.message ||
-          (isAr ? 'فشل تسجيل الدخول عبر Google' : 'Google sign-in failed');
+        const raw: string = err.response?.data?.message || err.message || '';
+        // F-07: an existing password account is never linked automatically.
+        const linkRequired = /already exists/i.test(raw);
+        const msg = linkRequired
+          ? (isAr
+              ? 'يوجد حساب بهذا البريد. سجّل الدخول بكلمة المرور ثم اربط Google من صفحة حسابك.'
+              : raw)
+          : raw || (isAr ? 'فشل تسجيل الدخول عبر Google' : 'Google sign-in failed');
         setLocalError(msg);
         if (onError) onError(msg);
       } finally {
+        nonceRef.current = null; // nonce is single use: next attempt re-initializes GIS
+        nonceExpiresAtRef.current = 0;
         setLoading(false);
       }
     },
-    [isAr, locale, login, onError, onSuccess, router]
+    [isAr, locale, login, mode, onError, onSuccess, router]
   );
 
-  // 1. Detect OAuth redirect callback via window.location.hash
+  useEffect(() => {
+    callbackRef.current = handleCredentialResponse;
+  }, [handleCredentialResponse]);
+
+  // 1. Detect OAuth redirect callback via window.location.hash.
+  //    Only an ID token is accepted; access tokens cannot prove the audience.
   useEffect(() => {
     setMounted(true);
 
@@ -71,14 +133,12 @@ export default function GoogleAuthButton({ locale, onSuccess, onError }: GoogleA
     const hash = window.location.hash;
     if (!hash) return;
 
-    if (hash.includes('id_token=') || hash.includes('access_token=')) {
+    if (hash.includes('id_token=')) {
       const params = new URLSearchParams(hash.replace(/^#/, ''));
-      const token = params.get('id_token') || params.get('access_token');
-      if (token) {
-        // Clean up hash from browser address bar
-        window.history.replaceState(null, '', window.location.pathname + window.location.search);
-        handleCredentialResponse({ credential: token });
-      }
+      const token = params.get('id_token');
+      // Clean up hash from browser address bar
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      if (token) handleCredentialResponse({ credential: token });
     } else if (hash.includes('error=')) {
       const params = new URLSearchParams(hash.replace(/^#/, ''));
       const errorType = params.get('error');
@@ -99,49 +159,33 @@ export default function GoogleAuthButton({ locale, onSuccess, onError }: GoogleA
     }
   }, [handleCredentialResponse, isAr, locale, onError]);
 
-  // 2. Load Google Identity Services SDK for One Tap
+  // 2. Load the Google Identity Services SDK (initialised per attempt with a nonce)
   useEffect(() => {
     if (!mounted || !clientId) return;
 
     const scriptId = 'google-gsi-script';
-    let script = document.getElementById(scriptId) as HTMLScriptElement | null;
-
-    const initGsi = () => {
-      if (window.google?.accounts?.id) {
-        window.google.accounts.id.initialize({
-          client_id: clientId,
-          callback: handleCredentialResponse,
-          auto_select: false,
-          cancel_on_tap_outside: true,
-        });
-      }
-    };
-
-    if (!script) {
-      script = document.createElement('script');
+    if (!document.getElementById(scriptId)) {
+      const script = document.createElement('script');
       script.id = scriptId;
       script.src = 'https://accounts.google.com/gsi/client';
       script.async = true;
       script.defer = true;
-      script.onload = initGsi;
       document.body.appendChild(script);
-    } else {
-      initGsi();
     }
-  }, [clientId, handleCredentialResponse, mounted]);
+  }, [clientId, mounted]);
 
-  const redirectToGoogleOAuth = () => {
+  const redirectToGoogleOAuth = (nonce: string) => {
     if (typeof window === 'undefined') return;
     const redirectUri = `${window.location.origin}/${locale}/login`;
     const oauthUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${encodeURIComponent(
       clientId
     )}&redirect_uri=${encodeURIComponent(
       redirectUri
-    )}&response_type=id_token%20token&scope=openid%20profile%20email&nonce=${Date.now()}`;
+    )}&response_type=id_token&scope=openid%20profile%20email&nonce=${encodeURIComponent(nonce)}`;
     window.location.href = oauthUrl;
   };
 
-  const handleCustomClick = () => {
+  const handleCustomClick = async () => {
     if (loading) return;
 
     if (!clientId) {
@@ -156,21 +200,33 @@ export default function GoogleAuthButton({ locale, onSuccess, onError }: GoogleA
     setLoading(true);
     setLocalError(null);
 
-    // Try Google prompt first; fallback to direct OAuth redirect if dismissed, blocked, or timed out
-    if (window.google?.accounts?.id) {
+    let nonce: string;
+    try {
+      nonce = await ensureNonce();
+    } catch {
+      const msg = isAr ? 'تعذر بدء تسجيل الدخول عبر Google' : 'Could not start Google sign-in';
+      setLocalError(msg);
+      if (onError) onError(msg);
+      setLoading(false);
+      return;
+    }
+
+    // Try the Google prompt first; fall back to a redirect if dismissed, blocked, or timed out
+    if (window.google?.accounts?.id && gisInitializedForRef.current === nonce) {
       try {
+        // GIS was initialized once for this nonce in ensureNonce(); just prompt.
         let responded = false;
         window.google.accounts.id.prompt((notification: any) => {
           responded = true;
           if (notification.isNotDisplayed() || notification.isSkippedMoment()) {
-            redirectToGoogleOAuth();
+            redirectToGoogleOAuth(nonce);
           }
         });
 
         // If prompt does not trigger within 1.2s (e.g. FedCM cooldown/suppressed), redirect directly
         setTimeout(() => {
           if (!responded) {
-            redirectToGoogleOAuth();
+            redirectToGoogleOAuth(nonce);
           }
         }, 1200);
         return;
@@ -179,7 +235,7 @@ export default function GoogleAuthButton({ locale, onSuccess, onError }: GoogleA
       }
     }
 
-    redirectToGoogleOAuth();
+    redirectToGoogleOAuth(nonce);
   };
 
   if (!mounted) {

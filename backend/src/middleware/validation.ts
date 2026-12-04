@@ -77,10 +77,12 @@ export const loginSchema = z.object({
   }),
 });
 
+// NEW-02: browsers send the refresh token only as the httpOnly cookie, so the
+// body field is optional (the controller falls back to the cookie).
 export const refreshTokenSchema = z.object({
   body: z.object({
-    refreshToken: z.string().min(1, 'Refresh token is required'),
-  }),
+    refreshToken: z.string().min(1).optional(),
+  }).passthrough(),
 });
 
 // ─── Checkout Validation ──────────────────────────────────────────────────────

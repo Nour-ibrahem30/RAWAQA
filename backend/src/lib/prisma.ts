@@ -3,9 +3,9 @@
 // so we must NOT hard-import 'dotenv/config' at module top. Load it lazily only
 // when running under Node. This preserves the previous local/Render behavior
 // (standalone scripts importing prisma.ts still get .env loaded).
-if (typeof process !== 'undefined' && process.versions?.node) {
+if (typeof process !== 'undefined' && process.versions?.node && !process.env.RAWAQA_SKIP_DOTENV) {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    // eslint-disable-next-line @typescript-eslint/no-require-imports -- dotenv is Node-only; skipped on Workers
     require('dotenv').config();
   } catch {
     /* dotenv not present (e.g. Worker bundle) — ignore */

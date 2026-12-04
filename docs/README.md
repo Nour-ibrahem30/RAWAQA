@@ -1,74 +1,52 @@
-# RAWAQA Documentation Hub
+# RAWAQA Documentation
 
-**Last reviewed:** 19 November 2026  
-**Code reference:** `refactor/postgresql-prisma`
+Single entry point. Everything outside `docs/archive/` describes the code as it exists on branch `refactor/postgresql-prisma` and was checked against the source on 2026-12-01. The implementation is the source of truth: when a document and the code disagree, the code wins and the document needs fixing.
 
-> **Important documentation correction:** Some older documents in this repository describe an earlier static prototype and an obsolete MongoDB/Mongoose target. They are historical planning material, not the source of truth for the current implementation. The current code uses a Next.js 15.5.26 / React 19 frontend and a TypeScript backend with PostgreSQL and Prisma 7.10. Always verify implementation claims against the current source code and deployment configuration.
+## Where to start
 
-## Start here
-
-| Audience | Start with |
+| You are | Read first |
 |---|---|
-| Non-technical team members | [Arabic Team Guide](team-guide/README.md) |
-| Business / product stakeholders | [Business Guide](team-guide/BUSINESS-GUIDE.md) |
-| Understanding the customer journey | [System Walkthrough](team-guide/SYSTEM-WALKTHROUGH.md) |
-| Understanding what is implemented | [Current Status & Glossary](team-guide/STATUS-AND-GLOSSARY.md) |
-| Academic / BIS project planning | [Academic Project Baseline](team-guide/ACADEMIC-PROJECT-BASELINE.md) |
-| Developers | Current source code, package manifests, Prisma schema, and the technical documents below |
+| New developer | [architecture/overview.md](architecture/overview.md), then [deployment/local-development.md](deployment/local-development.md) |
+| Backend developer | [backend/architecture.md](backend/architecture.md), [backend/api-reference.md](backend/api-reference.md), [database/architecture.md](database/architecture.md) |
+| Frontend developer | [frontend/architecture.md](frontend/architecture.md) |
+| Security reviewer | [security/security-architecture.md](security/security-architecture.md), [security/authentication-and-authorization.md](security/authentication-and-authorization.md) |
+| DevOps | [deployment/production-deployment.md](deployment/production-deployment.md), [architecture/cloudflare-workers.md](architecture/cloudflare-workers.md), [deployment/environment-configuration.md](deployment/environment-configuration.md) |
+| Project manager / client | [project-status/implementation-status.md](project-status/implementation-status.md), [project-status/integration-status.md](project-status/integration-status.md), [project-status/remaining-work.md](project-status/remaining-work.md) |
+| Non-technical team member (Arabic) | [team/README.md](team/README.md) |
+| AI coding agent | [team/ai-agent-guide.md](team/ai-agent-guide.md) |
 
-## Current implementation reference
+## Map
 
-| Area | Current source of truth |
+| Folder | Contents |
 |---|---|
-| Frontend framework versions | `frontend/package.json` |
-| Backend dependencies and scripts | `backend/package.json` |
-| Database entities and relations | `backend/prisma/schema.prisma` |
-| Checkout pricing / shipping rules | `backend/src/services/checkout.service.ts` |
-| API route registration | `backend/src/routes/` and `backend/src/app.ts` |
-| Business logic | `backend/src/services/` |
-| Data access | `backend/src/repositories/` |
-| Deployment configuration | Vercel / Cloudflare project settings (not fully provable from repository files alone) |
+| [architecture/](architecture/) | System overview and technology catalog, Cloudflare Workers (API + jobs Worker), background jobs (Queues, Cron, outbox), order/checkout/payment lifecycle |
+| [frontend/](frontend/) | Next.js application structure, state, API client, i18n |
+| [backend/](backend/) | Express application layers, middleware order, full API reference |
+| [database/](database/) | PostgreSQL / Prisma / Neon design, generated schema reference, migration drift |
+| [security/](security/) | Authentication, authorization, security controls, Google sign-in remediation record |
+| [integrations/](integrations/) | Kashier, Odoo, Cloudinary, Cloudflare R2 (storage + migration procedure), email and SMS |
+| [deployment/](deployment/) | Local setup, environment variables, production deployment |
+| [testing/](testing/) | Test strategy and what is actually covered |
+| [team/](team/) | Arabic team guide, academic baseline, process documents, AI agent guide, how to maintain these docs |
+| [project-status/](project-status/) | Feature status matrix, integration status, remaining work |
+| [archive/](archive/) | Historical planning specifications. Not current. See [archive/README.md](archive/README.md) |
 
-## Technical documentation areas
+## Status vocabulary used everywhere
 
-The repository contains historical and technical documents organized by topic:
+| Term | Meaning |
+|---|---|
+| **Working (verified)** | Code exists and a test or direct evidence in this repository shows it works |
+| **Code only** | Code exists, no automated test covers it, behavior against the real service is unverified |
+| **Test mode** | Wired to a provider's sandbox or test configuration only |
+| **Configured, not verified** | Configuration exists, runtime behavior not observed |
+| **Not implemented** | No code exists |
+| **Blocked** | Needs credentials or external access to verify |
 
-- `00-ai/` — AI-assisted development context and repository conventions.
-- `01-product/` — product vision, requirements, scope and roadmap.
-- `02-requirements/` — functional and non-functional requirements.
-- `03-architecture/` — architecture, security, data flow and system design.
-- `04-api/` — API reference and OpenAPI material.
-- `05-database/` — database design and data dictionary.
-- `06-integrations/` — Odoo and SMS integration specifications.
-- `08-security/` — security controls and guidance.
-- `09-testing/` — testing strategy and QA plans.
-- `10-deployment/` — deployment notes.
-- `11-project-management/` — planning and delivery documents.
-- `12-client-proposal/` — historical commercial scope and proposal material.
+"Production verified" is never claimed in these documents. Nothing in the repository proves what is deployed.
 
-Some of these files predate the current architecture. Treat specifications as intended behavior unless verified in code and the live environment.
+## Related files outside `docs/`
 
-## Current high-level stack
-
-- **Frontend:** Next.js 15.5.26, React 19, TypeScript, Tailwind CSS, next-intl.
-- **Backend:** TypeScript, Express-based API, Cloudflare Workers entry point.
-- **Database:** PostgreSQL hosted through Neon; Prisma 7.10.
-- **Media:** Cloudinary integration code.
-- **Payments:** Kashier integration code; project context identifies the current setup as test mode.
-- **External operations:** Odoo and SMS service code exist; production connectivity is not verified by source presence alone.
-- **Observability:** Sentry and structured logging code exist; live activation depends on environment configuration.
-
-## Integration status rule
-
-Use the following language in reports and presentations:
-
-- **Implemented in code:** relevant source code exists.
-- **Tested in sandbox:** a test environment has been exercised and evidence is available.
-- **Production verified:** a real production integration has been checked successfully with current evidence.
-- **Not verified:** do not claim the integration is operational.
-
-See [Current Status & Glossary](team-guide/STATUS-AND-GLOSSARY.md) for the team-friendly checklist.
-
-## Academic use and data protection
-
-RAWAQA is a commercial project developed for a client/company. Academic use requires appropriate permission, a separate academic copy where needed, test data instead of customer data, removal of secrets, and accurate contribution records. See [Academic Project Baseline](team-guide/ACADEMIC-PROJECT-BASELINE.md).
+- Project README: [../README.md](../README.md)
+- Worker configuration: [../backend/wrangler.toml](../backend/wrangler.toml)
+- Prisma schema: [../backend/prisma/schema.prisma](../backend/prisma/schema.prisma)
+- AI agent skills (vendor Neon skills): `../.agents/`

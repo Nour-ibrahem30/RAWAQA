@@ -1,5 +1,6 @@
-﻿'use client';
+'use client';
 
+import { uploadImage } from '@/lib/imageUpload';
 import { useEffect, useRef, useState } from 'react';
 import Image from 'next/image';
 import { categoriesApi } from '@/lib/api';
@@ -18,28 +19,7 @@ const CARD = {
 const GOLD   = '#D2B56A';
 const BORDER = 'rgba(210,181,106,.15)';
 
-// ── Direct Cloudinary upload (bypasses backend / Cloudflare Workers) ──────────
-async function uploadToCloudinaryDirect(file: File): Promise<string> {
-  const cloudName = process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME;
-  const preset    = process.env.NEXT_PUBLIC_CLOUDINARY_UPLOAD_PRESET;
-  if (!cloudName || !preset) throw new Error('Cloudinary env vars missing');
-
-  const fd = new FormData();
-  fd.append('file', file);
-  fd.append('upload_preset', preset);
-  fd.append('folder', 'rawaqa/categories');
-
-  const res = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/image/upload`, {
-    method: 'POST',
-    body: fd,
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error?.message || 'Cloudinary upload failed');
-  }
-  const data = await res.json();
-  return data.secure_url as string;
-}
+// ── Image upload: Cloudinary or R2 per NEXT_PUBLIC_IMAGE_STORAGE (lib/imageUpload.ts) ──
 
 export default function AdminCategoriesPage() {
   const [categories, setCategories] = useState<Category[]>([]);
@@ -128,7 +108,7 @@ export default function AdminCategoriesPage() {
       let imageUrl = form.image;
       if (imageFile) {
         setUploadingImg(true);
-        try { imageUrl = await uploadToCloudinaryDirect(imageFile); }
+        try { imageUrl = await uploadImage(imageFile, 'categories'); }
         catch (err: unknown) { showToast((err as Error).message || 'فشل رفع الصورة', 'error'); return; }
         finally { setUploadingImg(false); }
       }

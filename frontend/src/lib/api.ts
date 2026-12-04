@@ -1,4 +1,5 @@
 import type { ApiResponse, Cart, CartTotals, Category, CheckoutPayload, Coupon, CouponApplyResult, Order, Product, User, AdminStats } from './types';
+import { getAccessToken, setAccessToken } from './auth-token';
 export type { Coupon, CouponApplyResult } from './types';
 
 export function getApiBase(): string {
@@ -33,7 +34,7 @@ async function apiFetch<T>(
 
   // Attach auth token if available (client side)
   if (typeof window !== 'undefined') {
-    const token = localStorage.getItem('accessToken');
+    const token = getAccessToken();
     if (token) headers['Authorization'] = `Bearer ${token}`;
 
     const sessionId = localStorage.getItem('sessionId');
@@ -74,7 +75,7 @@ async function apiFetch<T>(
   if (res.status === 401 && typeof window !== 'undefined') {
     const refreshed = await tryRefreshToken();
     if (refreshed) {
-      headers['Authorization'] = `Bearer ${localStorage.getItem('accessToken')}`;
+      headers['Authorization'] = `Bearer ${getAccessToken()}`;
       const retry = await fetch(`${apiBase}${path}`, {
         ...fetchOptions,
         credentials: 'include',
@@ -96,59 +97,96 @@ async function apiFetch<T>(
 }
 
 /**
- * SECURITY FIX (MED-06): Refresh token flow using httpOnly cookies
- * 
- * The refresh token is now stored server-side in an httpOnly cookie,
- * not in localStorage. This prevents XSS attacks from stealing the
- * long-lived refresh token.
- * 
- * The access token is still stored in localStorage for the Authorization
- * header because:
- * 1. It's short-lived (typically 15-60 minutes)
- * 2. It's needed for API requests that may not support cookies
- * 3. If an attacker can run XSS, they can make authenticated requests anyway
+ * Token handling (F-18):
+ *  - refresh token: httpOnly cookie only (set/rotated/cleared by the backend);
+ *  - access token: memory only (lib/auth-token.ts), sent as a Bearer header.
+ * Nothing credential-bearing is written to Web Storage.
  */
-async function tryRefreshToken(): Promise<boolean> {
-  try {
-    const apiBase = getApiBase();
-    // SECURITY FIX: Refresh uses httpOnly cookie, no localStorage needed
+// F-18: the access token lives only in memory (lib/auth-token.ts). Refresh
+// rotates the httpOnly refresh cookie, and the backend treats a replayed
+// (already rotated) refresh token as theft and revokes the session. So:
+//  - one refresh at a time per tab (single-flight promise), and
+//  - one at a time across tabs (Web Locks API), so tab B sends the cookie that
+//    tab A's refresh just rotated instead of the stale one.
+let refreshInFlight: Promise<boolean> | null = null;
+
+async function doRefresh(): Promise<boolean> {
+  const apiBase = getApiBase();
+  for (let attempt = 0; attempt < 2; attempt++) {
     const res = await fetch(`${apiBase}/auth/refresh`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      credentials: 'include', // Send httpOnly refresh token cookie
-      body: JSON.stringify({}), // Body can be empty, token comes from cookie
+      credentials: 'include', // the refresh token travels only as the httpOnly cookie
+      body: JSON.stringify({}),
     });
-    if (!res.ok) return false;
+    // 409: another request rotated the token first; the browser now holds the
+    // new cookie, so retry once.
+    if (res.status === 409) continue;
+    if (!res.ok) {
+      setAccessToken(null);
+      return false;
+    }
     const data = await res.json();
-    // Only store access token in localStorage (short-lived, for header auth)
-    // Refresh token stays in httpOnly cookie (set by backend)
-    localStorage.setItem('accessToken', data.data.accessToken);
-    return true;
-  } catch {
-    return false;
+    setAccessToken(data?.data?.accessToken ?? null);
+    return !!data?.data?.accessToken;
   }
+  return false;
+}
+
+export async function tryRefreshToken(): Promise<boolean> {
+  if (refreshInFlight) return refreshInFlight;
+  const run = async (): Promise<boolean> => {
+    try {
+      const locks = typeof navigator !== 'undefined' ? (navigator as any).locks : undefined;
+      if (locks?.request) {
+        return await locks.request('rawaqa-auth-refresh', () => doRefresh());
+      }
+      return await doRefresh();
+    } catch {
+      return false;
+    }
+  };
+  refreshInFlight = run().finally(() => {
+    refreshInFlight = null;
+  });
+  return refreshInFlight;
 }
 
 /* ============ AUTH ============ */
 export const authApi = {
   register: (payload: { firstName: string; lastName: string; email: string; phone: string; password: string }) =>
-    apiFetch<{ user: User; accessToken: string; refreshToken: string }>('/auth/register', {
+    apiFetch<{ user: User; accessToken: string; /** no longer returned: httpOnly cookie only (F-18) */ refreshToken?: string }>('/auth/register', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
   login: (email: string, password: string) =>
-    apiFetch<{ user: User; accessToken: string; refreshToken: string }>('/auth/login', {
+    apiFetch<{ user: User; accessToken: string; /** no longer returned: httpOnly cookie only (F-18) */ refreshToken?: string }>('/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password }),
     }),
 
-  googleAuth: (credential: string) =>
-    apiFetch<{ user: User; accessToken: string; refreshToken: string }>('/auth/google', {
+  /** Single-use OIDC nonce; also sets the httpOnly binding cookie. */
+  googleNonce: () =>
+    apiFetch<{ nonce: string; binding: string; expiresAt: string }>('/auth/google/nonce', {
       method: 'POST',
-      body: JSON.stringify({ credential }),
+      body: JSON.stringify({}),
     }),
 
+  googleAuth: (credential: string, binding?: string) =>
+    apiFetch<{ user: User; accessToken: string; /** no longer returned: httpOnly cookie only (F-18) */ refreshToken?: string }>('/auth/google', {
+      method: 'POST',
+      body: JSON.stringify({ credential }),
+      ...(binding ? { headers: { 'X-Google-Binding': binding } as HeadersInit } : {}),
+    }),
+
+  /** F-07: explicitly link Google to the signed-in account. */
+  googleLink: (credential: string, binding?: string) =>
+    apiFetch('/auth/google/link', {
+      method: 'POST',
+      body: JSON.stringify({ credential }),
+      ...(binding ? { headers: { 'X-Google-Binding': binding } as HeadersInit } : {}),
+    }),
   logout: () =>
     apiFetch('/auth/logout', {
       method: 'POST',
@@ -479,7 +517,7 @@ export const adminApi = {
 
   // Excel export — returns a blob URL for direct download
   exportOrders: async (params?: { status?: string; from?: string; to?: string }) => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('accessToken') : '';
+    const token = typeof window !== 'undefined' ? getAccessToken() : '';
     const q = new URLSearchParams();
     if (params?.status) q.set('status', params.status);
     if (params?.from)   q.set('from', params.from);
@@ -492,7 +530,7 @@ export const adminApi = {
   },
 
   exportAnalytics: async () => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('accessToken') : '';
+    const token = typeof window !== 'undefined' ? getAccessToken() : '';
     const res = await fetch(`${getApiBase()}/admin/export/analytics`, {
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -623,7 +661,7 @@ export const uploadApi = {
     const formData = new FormData();
     files.forEach((f) => formData.append('images', f));
     const apiBase = getApiBase();
-    let token = typeof window !== 'undefined' ? localStorage.getItem('accessToken') : null;
+    let token = typeof window !== 'undefined' ? getAccessToken() : null;
 
     let res = await fetch(`${apiBase}/upload/direct`, {
       method: 'POST',
@@ -637,7 +675,7 @@ export const uploadApi = {
     if (res.status === 401 && typeof window !== 'undefined') {
       const refreshed = await tryRefreshToken();
       if (refreshed) {
-        token = localStorage.getItem('accessToken');
+        token = getAccessToken();
         res = await fetch(`${apiBase}/upload/direct`, {
           method: 'POST',
           headers: {

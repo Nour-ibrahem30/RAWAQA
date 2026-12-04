@@ -6,6 +6,7 @@ import { useParams, useRouter } from 'next/navigation';
 import { useTranslations } from 'next-intl';
 import { useAuth } from '@/context/AuthContext';
 import { useToast } from '@/context/ToastContext';
+import GoogleAuthButton from '@/components/auth/GoogleAuthButton';
 import { authApi, ordersApi, addressesApi, type ShippingAddressPayload } from '@/lib/api';
 import { formatPrice, orderStatusColor, orderStatusLabel } from '@/lib/utils';
 import type { Order } from '@/lib/types';
@@ -593,6 +594,23 @@ export default function AccountPage() {
                   </button>
                 </div>
               </form>
+            </div>
+
+            {/* F-07: explicit Google account linking (requires this signed-in session) */}
+            <div style={{ background: CARD, border: `1px solid ${BORDER}`, borderRadius: 20, padding: '1.5rem' }}>
+              <h3 style={{ fontSize: '.9rem', fontWeight: 700, color: IVORY, marginBottom: '.5rem' }}>
+                {isAr ? 'ربط حساب Google' : 'Link your Google account'}
+              </h3>
+              <p style={{ fontSize: '.78rem', color: DIM, marginBottom: '1rem' }}>
+                {isAr
+                  ? 'بعد الربط يمكنك تسجيل الدخول باستخدام Google لهذا الحساب.'
+                  : 'After linking, you can sign in to this account with Google.'}
+              </p>
+              <GoogleAuthButton
+                locale={locale}
+                mode="link"
+                onSuccess={() => showToast(isAr ? 'تم ربط حساب Google' : 'Google account linked', 'success')}
+              />
             </div>
           </div>
         )}

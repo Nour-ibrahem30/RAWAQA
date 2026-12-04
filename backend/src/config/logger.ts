@@ -23,11 +23,11 @@ function makeWorkerLogger() {
 // ── Node / Render — full Winston ──────────────────────────────────────────────
 function makeNodeLogger() {
   // Dynamic require so the import never executes on Workers
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  // eslint-disable-next-line @typescript-eslint/no-require-imports -- Node-only, lazily loaded (never on Workers)
   const winston       = require('winston');
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  // eslint-disable-next-line @typescript-eslint/no-require-imports -- Node-only, lazily loaded (never on Workers)
   const DailyRotateFile = require('winston-daily-rotate-file');
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  // eslint-disable-next-line @typescript-eslint/no-require-imports -- Node-only, lazily loaded (never on Workers)
   const path = require('path');
 
   const logLevel       = process.env['LOG_LEVEL'] || 'info';

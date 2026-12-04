@@ -348,10 +348,10 @@ export const createProduct = async (data: any): Promise<any> => {
   }
 
   // Slug generation
-  let slugEn = data.slugEn?.toLowerCase().trim() ||
+  const slugEn = data.slugEn?.toLowerCase().trim() ||
     (data.nameEn || sku).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') ||
     `prod-${Date.now()}`;
-  let slugAr = data.slugAr?.toLowerCase().trim() || slugEn;
+  const slugAr = data.slugAr?.toLowerCase().trim() || slugEn;
 
   // Normalise images: string[] → {url, isPrimary, order}[]
   let images: any[] = [];

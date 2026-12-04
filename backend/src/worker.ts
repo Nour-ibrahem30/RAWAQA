@@ -18,7 +18,7 @@
  *   - start background workers (outbox / auto-cancel / reconciliation)
  *   - register process signal / uncaught-exception handlers
  *
- * Known Phase-2 limitations (see docs/05-database/cloudflare-workers-migration.md):
+ * Known Phase-2 limitations (see docs/archive/database/cloudflare-workers-migration.md):
  *   - Upload endpoints require the deferred R2 adapter and are NOT Worker-ready.
  *   - Background jobs continue to run on the Node/Render deployment.
  *   - express-rate-limit is per-isolate (not a global limiter) on Workers.

@@ -1,4 +1,5 @@
 import { Vonage } from '@vonage/server-sdk';
+import { maskPhone } from '../lib/redact';
 import { env } from '../config/env';
 import { logInfo, logError } from '../config/logger';
 
@@ -74,7 +75,7 @@ class SMSService {
       });
 
       if (result.messages && result.messages[0] && result.messages[0].status === '0') {
-        logInfo(`SMS sent successfully to ${normalizedPhone}`);
+        logInfo(`SMS sent successfully to ${maskPhone(normalizedPhone)}`);
         return {
           success: true,
           messageId: result.messages[0].messageId,

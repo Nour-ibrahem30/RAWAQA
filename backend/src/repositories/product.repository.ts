@@ -243,19 +243,47 @@ export class ProductRepository {
   /**
    * Finalizes stock upon order fulfillment (deducts onHandQuantity and reservedQuantity).
    */
+  /**
+   * Commit a RESERVED quantity at delivery (F-04). Guarded: only succeeds when
+   * the reservation and the on-hand stock both still cover the quantity, so
+   * reservedQuantity/onHandQuantity can never go negative. Returns false when
+   * the guard fails (inconsistent inventory; caller must abort).
+   */
   async commitStock(
     productId: string,
     quantity: number,
     tx?: Prisma.TransactionClient
-  ): Promise<void> {
+  ): Promise<boolean> {
     const client = tx ?? prisma;
-    await client.inventory.updateMany({
-      where: { productId },
+    const result = await client.inventory.updateMany({
+      where: { productId, reservedQuantity: { gte: quantity }, onHandQuantity: { gte: quantity } },
       data: {
         onHandQuantity: { decrement: quantity },
         reservedQuantity: { decrement: quantity },
       },
     });
+    return result.count === 1;
+  }
+
+  /**
+   * Deliver a quantity that was never reserved (legacy / repaired orders):
+   * takes it from AVAILABLE stock directly. Guarded the same way as
+   * reserveStock, so it fails instead of overselling.
+   */
+  async consumeUnreservedStock(
+    productId: string,
+    quantity: number,
+    tx?: Prisma.TransactionClient
+  ): Promise<boolean> {
+    const client = tx ?? prisma;
+    const result = await client.inventory.updateMany({
+      where: { productId, availableQuantity: { gte: quantity }, onHandQuantity: { gte: quantity } },
+      data: {
+        onHandQuantity: { decrement: quantity },
+        availableQuantity: { decrement: quantity },
+      },
+    });
+    return result.count === 1;
   }
 
   // ─── Categories ────────────────────────────────────────────────

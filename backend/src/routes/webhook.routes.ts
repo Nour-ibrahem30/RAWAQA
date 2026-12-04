@@ -39,7 +39,12 @@ router.post(
   (req, _res, next) => {
     if (Buffer.isBuffer(req.body)) {
       (req as any).rawBody = req.body.toString('utf8');
-      req.body = JSON.parse((req as any).rawBody);
+      try {
+        req.body = JSON.parse((req as any).rawBody);
+      } catch {
+        // leave the raw string; the controller answers 400 (not 500, which Kashier would retry)
+        req.body = (req as any).rawBody;
+      }
     }
     next();
   },

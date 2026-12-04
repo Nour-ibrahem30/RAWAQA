@@ -1,4 +1,5 @@
 import jwt, { SignOptions } from 'jsonwebtoken';
+import { randomUUID } from 'crypto';
 import { env } from '../config/env';
 import { UserRole } from '../generated/prisma/client';
 
@@ -22,15 +23,19 @@ export const generateAccessToken = (payload: IAccessTokenPayload): string => {
     expiresIn: env.JWT_ACCESS_EXPIRES_IN,
     issuer: 'rawaqa-api',
     audience: 'rawaqa-client',
+    algorithm: 'HS256',
   } as SignOptions);
 };
 
 // Generate refresh token
 export const generateRefreshToken = (payload: IRefreshTokenPayload): string => {
-  return jwt.sign(payload, env.JWT_REFRESH_SECRET, {
+  // rti: random per-token id. Without it, two refreshes in the same second (iat
+  // has 1 s resolution) produce byte-identical tokens and rotation is a no-op.
+  return jwt.sign({ ...payload, rti: randomUUID() }, env.JWT_REFRESH_SECRET, {
     expiresIn: env.JWT_REFRESH_EXPIRES_IN,
     issuer: 'rawaqa-api',
     audience: 'rawaqa-client',
+    algorithm: 'HS256',
     jwtid: payload.sessionId,
   } as SignOptions);
 };
@@ -39,6 +44,7 @@ export const generateRefreshToken = (payload: IRefreshTokenPayload): string => {
 export const verifyAccessToken = (token: string): IAccessTokenPayload => {
   try {
     const decoded = jwt.verify(token, env.JWT_ACCESS_SECRET, {
+      algorithms: ['HS256'],
       issuer: 'rawaqa-api',
       audience: 'rawaqa-client',
     }) as IAccessTokenPayload;
@@ -59,6 +65,7 @@ export const verifyAccessToken = (token: string): IAccessTokenPayload => {
 export const verifyRefreshToken = (token: string): IRefreshTokenPayload => {
   try {
     const decoded = jwt.verify(token, env.JWT_REFRESH_SECRET, {
+      algorithms: ['HS256'],
       issuer: 'rawaqa-api',
       audience: 'rawaqa-client',
     }) as IRefreshTokenPayload;
@@ -75,10 +82,6 @@ export const verifyRefreshToken = (token: string): IRefreshTokenPayload => {
   }
 };
 
-// Decode token without verification (for debugging)
-export const decodeToken = (token: string): any => {
-  return jwt.decode(token);
-};
 
 // Calculate token expiry duration in milliseconds
 export const getAccessTokenExpiryMs = (): number => {

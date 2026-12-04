@@ -67,6 +67,24 @@ export class UserRepository {
 
   // ─── Refresh Sessions ──────────────────────────────────────────
 
+  /**
+   * Atomically attach a Google subject to an account that has none yet (F-07).
+   * Returns false if the account was linked meanwhile or the subject already
+   * belongs to another account (unique googleId).
+   */
+  async linkGoogleIdentity(userId: string, googleId: string, opts: { clearPassword: boolean }): Promise<boolean> {
+    try {
+      const result = await prisma.user.updateMany({
+        where: { id: userId, googleId: null },
+        data: { googleId, isEmailVerified: true, ...(opts.clearPassword ? { password: null } : {}) },
+      });
+      return result.count === 1;
+    } catch (err) {
+      if ((err as { code?: string })?.code === 'P2002') return false;
+      throw err;
+    }
+  }
+
   async createRefreshSession(data: {
     sessionId: string;
     userId: string;
@@ -97,7 +115,24 @@ export class UserRepository {
     void reason;
   }
 
-  async updateRefreshSession(sessionId: string, data: { tokenHash?: string; lastUsedAt?: Date; deviceInfo?: any }): Promise<void> {
+  /**
+   * Compare-and-swap rotation: replaces the token hash only if the session is
+   * still active AND still holds the hash the caller verified. Returns false
+   * when another request rotated or revoked it first (NEW-01).
+   */
+  async rotateRefreshSession(
+    sessionId: string,
+    expectedTokenHash: string,
+    data: { tokenHash: string; deviceInfo?: any }
+  ): Promise<boolean> {
+    const result = await prisma.refreshSession.updateMany({
+      where: { sessionId, tokenHash: expectedTokenHash, revoked: false, expiresAt: { gt: new Date() } },
+      data,
+    });
+    return result.count === 1;
+  }
+
+  async updateRefreshSession(sessionId: string, data: { tokenHash?: string; deviceInfo?: any }): Promise<void> {
     await prisma.refreshSession.updateMany({
       where: { sessionId },
       data,
@@ -151,6 +186,23 @@ export class UserRepository {
       where: { id },
       data: { used: true },
     });
+  }
+
+  /** Latest token for user + purpose (used or not), for resend cooldown. */
+  async findLatestOtpToken(userId: string, purpose: OtpPurpose): Promise<OtpToken | null> {
+    return prisma.otpToken.findFirst({ where: { userId, purpose }, orderBy: { createdAt: 'desc' } });
+  }
+
+  /**
+   * Atomically consume a token: succeeds for exactly one caller, only while the
+   * token is unused and unexpired. Prevents double use under concurrency.
+   */
+  async consumeOtpToken(id: string): Promise<boolean> {
+    const res = await prisma.otpToken.updateMany({
+      where: { id, used: false, expiresAt: { gt: new Date() } },
+      data: { used: true },
+    });
+    return res.count === 1;
   }
 
   async incrementOtpAttempts(id: string): Promise<OtpToken> {

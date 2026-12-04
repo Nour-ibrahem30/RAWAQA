@@ -1,14 +1,15 @@
 'use client';
 
 import { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { authApi } from '@/lib/api';
+import { authApi, tryRefreshToken } from '@/lib/api';
 import type { User } from '@/lib/types';
+import { getAccessToken, setAccessToken } from '@/lib/auth-token';
 
 /**
  * AuthContext - Authentication state management
  * 
  * SECURITY FIX (MED-06): Refresh tokens are now stored in httpOnly cookies only.
- * - Access tokens: still in localStorage (short-lived, needed for Authorization header)
+ * - Access tokens: memory only (lib/auth-token.ts), restored after reload via silent refresh (F-18)
  * - Refresh tokens: httpOnly cookie only (server sets/clears via Set-Cookie)
  * - User data: localStorage for quick hydration (non-sensitive, for UX only)
  */
@@ -18,7 +19,7 @@ interface AuthContextValue {
   isLoading: boolean;
   isLoggedIn: boolean;
   isAdmin: boolean;
-  login: (accessToken: string, refreshToken: string, user: User) => void;
+  login: (accessToken: string, refreshToken: string | undefined, user: User) => void;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
 }
@@ -38,10 +39,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [isLoading, setIsLoading] = useState(true);
 
   const refreshUser = useCallback(async () => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('accessToken') : null;
-    if (!token) {
+    if (typeof window === 'undefined') {
       setIsLoading(false);
       return;
+    }
+    // F-18: the access token is memory-only, so after a reload it is gone.
+    // Restore the session silently from the httpOnly refresh cookie.
+    if (!getAccessToken()) {
+      const restored = await tryRefreshToken();
+      if (!restored) {
+        localStorage.removeItem('rawaqa_user');
+        setUser(null);
+        setIsLoading(false);
+        return;
+      }
     }
     try {
       const res = await authApi.me();
@@ -59,7 +70,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // Only wipe credentials on genuine 401/403 auth failures, not transient network errors
       if (err?.status === 401 || err?.status === 403) {
         if (typeof window !== 'undefined') {
-          localStorage.removeItem('accessToken');
+          setAccessToken(null);
           // SECURITY FIX (MED-06): No longer storing refreshToken in localStorage
           // It's now in httpOnly cookie, cleared by backend on logout
           localStorage.removeItem('rawaqa_user');
@@ -82,13 +93,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [refreshUser]);
 
   /**
-   * SECURITY FIX (MED-06): Login now only stores access token in localStorage.
+   * F-18: the access token is kept in memory only (never Web Storage).
    * The refresh token is automatically stored in an httpOnly cookie by the backend
    * via the Set-Cookie header. We ignore the refreshToken param here.
    */
-  const login = useCallback((accessToken: string, _refreshToken: string, userData: User) => {
-    // Only store access token (short-lived) in localStorage
-    localStorage.setItem('accessToken', accessToken);
+  const login = useCallback((accessToken: string, _refreshToken: string | undefined, userData: User) => {
+    // Memory only; restored after reload through the httpOnly refresh cookie.
+    setAccessToken(accessToken);
     // SECURITY: refreshToken is now in httpOnly cookie, not localStorage
     // The _refreshToken param is kept for API compatibility but not stored
     
@@ -118,7 +129,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch { /* ignore */ }
     
     if (typeof window !== 'undefined') {
-      localStorage.removeItem('accessToken');
+      setAccessToken(null);
       // SECURITY: refreshToken is cleared by backend via cookie expiration
       localStorage.removeItem('rawaqa_user');
     }

@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect } from 'react';
+import * as Sentry from '@sentry/nextjs';
 
 export default function GlobalError({
   error,
@@ -10,8 +11,8 @@ export default function GlobalError({
   reset: () => void;
 }) {
   useEffect(() => {
-    // Log error to console in development
-    console.error('Global Error:', error);
+    Sentry.captureException(error);
+    if (process.env.NODE_ENV !== 'production') console.error('Global Error:', error);
   }, [error]);
 
   return (

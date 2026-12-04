@@ -1,8 +1,5 @@
 {
-  "dependencies": {
-    "@aws-sdk/client-s3": "^3.1136.0",
-    "@aws-sdk/s3-request-presigner": "^3.1136.0",
-    "@neon/config": "^1.7.2",
-    "@neon/env": "^1.4.3"
-  }
+  "name": "rawaqa",
+  "private": true,
+  "description": "Monorepo root. Install and run from frontend/ and backend/ (each has its own lockfile)."
 }

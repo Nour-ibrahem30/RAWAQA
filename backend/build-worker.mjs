@@ -116,9 +116,12 @@ const requireBanner = [
   `const require = __cfCreateRequire(import.meta.url);`,
 ].join('\n');
 
-await build({
-  entryPoints: ['src/worker.ts'],
-  outfile: 'dist-worker/worker.mjs',
+// Two Workers share this bundling setup:
+//   dist-worker/worker.mjs     HTTP API Worker      (wrangler.toml)
+//   dist-jobs/jobs-worker.mjs  background jobs Worker (wrangler.jobs.toml)
+const buildWorker = (entry, outfile) => build({
+  entryPoints: [entry],
+  outfile,
   bundle: true,
   format: 'esm',
   platform: 'node',
@@ -142,4 +145,7 @@ await build({
   conditions: ['worker', 'node', 'import', 'require'],
 });
 
-console.log('✅ Worker bundle written to dist-worker/worker.mjs');
+await buildWorker('src/worker.ts', 'dist-worker/worker.mjs');
+console.log('Worker bundle written to dist-worker/worker.mjs');
+await buildWorker('src/jobs-worker.ts', 'dist-jobs/jobs-worker.mjs');
+console.log('Jobs Worker bundle written to dist-jobs/jobs-worker.mjs');

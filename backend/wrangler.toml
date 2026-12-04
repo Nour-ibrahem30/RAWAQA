@@ -3,7 +3,7 @@
 # =============================================================================
 # Phase 2: minimum infrastructure to run the existing Express app on Workers.
 # The Worker serves the HTTP REST API only. Background jobs and uploads remain
-# on the Node/Render deployment (see docs/05-database/cloudflare-workers-migration.md).
+# on the Node/Render deployment (see docs/archive/database/cloudflare-workers-migration.md).
 #
 # Deployment is NOT performed in Phase 2. This file is prepared for Phase 3+
 # and awaits explicit approval before any `wrangler deploy`.
@@ -68,6 +68,18 @@ CORS_CREDENTIALS = "true"
 CLIENT_URL = "https://rawaqa-ruby.vercel.app"
 CLIENT_URL_AR = "https://rawaqa-ruby.vercel.app/ar"
 CLIENT_URL_EN = "https://rawaqa-ruby.vercel.app/en"
+# Public base URL of THIS Worker (F-09). Kashier's per-payment serverWebhook is
+# ${SERVER_URL}/api/webhooks/kashier and must be publicly reachable over https.
+# Value = Worker name (above) on the account's workers.dev subdomain, as used by
+# frontend/e2e/workers-staging-validation.spec.ts. Change it if a custom domain
+# (e.g. api.rawaqa.com) is attached. Not a secret.
+SERVER_URL = "https://noisy-sun-5690.nouribrahem207.workers.dev"
+# KASHIER_MODE (test|live) is REQUIRED when Kashier keys are set (F-25) and must
+# match the key prefix (ksk_test_ / ksk_live_). Set it with the keys, e.g.
+#   wrangler secret put KASHIER_MODE
+# It is deliberately not hard-coded here: the deployed mode is owner-controlled.
+# Jobs are dispatched by the separate rawaqa-jobs Worker, not by this API Worker.
+JOBS_DISPATCH_ENABLED = "false"
 
 # Cookies / proxy (public)
 COOKIE_SECURE = "true"
@@ -80,7 +92,9 @@ HELMET_CSP_ENABLED = "true"
 LOG_LEVEL = "warn"
 LOG_FILE_ENABLED = "false"
 
-# Background workers are NOT run inside the request Worker (Phase 2 decision).
+# Background workers are NOT run inside the request Worker. They run in the separate
+# jobs Worker (wrangler.jobs.toml: Cloudflare Queues + Cron Triggers). This Worker only
+# writes outbox_events rows inside its database transactions.
 ENABLE_WORKERS = "false"
 OUTBOX_WORKER_ENABLED = "false"
 RECONCILIATION_ENABLED = "false"
@@ -109,6 +123,11 @@ SMS_PROVIDER = "mock"
 # Odoo ERP (disabled)
 ODOO_SYNC_ENABLED = "false"
 
+# Image storage for NEW uploads: cloudinary (current) | r2 (after the migration cutover).
+# R2 also needs R2_ACCOUNT_ID, R2_BUCKET, R2_PUBLIC_BASE_URL (vars) and the secrets below.
+STORAGE_PROVIDER = "cloudinary"
+# Google sign-in: require the single-use OIDC nonce (set "false" only during a staged rollout)
+GOOGLE_NONCE_REQUIRED = "true"
 # Cloudinary (public, non-secret)
 CLOUDINARY_ENABLED = "true"
 CLOUDINARY_FOLDER = "rawaqa/products"
@@ -143,6 +162,21 @@ FEATURE_REFERRAL = "false"
 #   wrangler secret put SMTP_USER
 #   wrangler secret put SMTP_PASS
 #   wrangler secret put SMTP_FROM
+#
+# Google sign-in (REQUIRED for Google login; must equal NEXT_PUBLIC_GOOGLE_CLIENT_ID):
+#   wrangler secret put GOOGLE_CLIENT_ID
+#
+# Kashier (webhooks are verified with the Payment API Key):
+#   wrangler secret put KASHIER_MERCHANT_ID
+#   wrangler secret put KASHIER_PAYMENT_API_KEY
+#   wrangler secret put KASHIER_SECRET_KEY
+#
+# OTP hashing key (optional; falls back to JWT_REFRESH_SECRET):
+#   wrangler secret put OTP_HASH_SECRET
+#
+# Cloudflare R2 (only when STORAGE_PROVIDER=r2):
+#   wrangler secret put R2_ACCESS_KEY_ID
+#   wrangler secret put R2_SECRET_ACCESS_KEY
 #
 # Cloudinary (needed for image uploads):
 #   wrangler secret put CLOUDINARY_API_KEY

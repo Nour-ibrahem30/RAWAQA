@@ -24,14 +24,12 @@ interface KashierConfig {
 }
 
 function getKashierConfig(): KashierConfig {
-  // Read directly from process.env to avoid issues with env validation fallback
-  const processEnvSecret = process.env.KASHIER_SECRET_KEY;
-  const envModuleSecret = env.KASHIER_SECRET_KEY;
-  
-  const secretKey = processEnvSecret || envModuleSecret || '';
-  const paymentApiKey = process.env.KASHIER_PAYMENT_API_KEY || env.KASHIER_PAYMENT_API_KEY || '';
-  const merchantId = process.env.KASHIER_MERCHANT_ID || env.KASHIER_MERCHANT_ID || '';
-  const mode = (process.env.KASHIER_MODE || env.KASHIER_MODE || 'test') as 'test' | 'live';
+  // Validated configuration only (F-01/F-25): env.ts fails closed, so there is
+  // no silent fallback to work around, and test/live keys are checked there.
+  const secretKey = env.KASHIER_SECRET_KEY || '';
+  const paymentApiKey = env.KASHIER_PAYMENT_API_KEY || '';
+  const merchantId = env.KASHIER_MERCHANT_ID || '';
+  const mode = env.KASHIER_MODE;
   
   const apiBaseUrl = mode === 'live'
     ? 'https://api.kashier.io'
@@ -75,7 +73,6 @@ export interface KashierWebhookPayload {
   cardBrand?: string;
   cardNumber?: string;          // Masked
   paymentMethod?: string;
-  signature?: string;           // May be in header instead
   [key: string]: unknown;       // Additional fields
 }
 
@@ -100,54 +97,99 @@ export function computeWebhookFingerprint(
 // ─── Signature Verification ────────────────────────────────────────────────────
 
 /**
- * Verify Kashier webhook signature using HMAC-SHA256.
- * Uses timing-safe comparison to prevent timing attacks.
- * 
- * @param payload - Raw request body as string (must be exact bytes received)
- * @param signature - x-kashier-signature header value
- * @param secretKey - KASHIER_SECRET_KEY from environment
- * @returns true if signature is valid, false otherwise
+ * Kashier signature value encoding, identical to `query-string`'s default
+ * (strict) encoding used in Kashier's reference implementation:
+ * encodeURIComponent plus ! ' ( ) * percent-encoded. Only values are encoded.
  */
-export function verifyWebhookSignature(
-  payload: string,
-  signature: string,
-  secretKey?: string
-): boolean {
-  const config = getKashierConfig();
-  const key = secretKey || config.secretKey;
+const encodeSignatureValue = (value: unknown): string =>
+  encodeURIComponent(String(value)).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 
-  if (!key) {
-    logError('KASHIER_SECRET_KEY not configured', new Error('Missing configuration'));
-    return false;
-  }
+/** Fields that MUST be covered by Kashier's signature before RAWAQA acts on a webhook. */
+export const REQUIRED_SIGNED_FIELDS = ['amount', 'currency', 'merchantOrderId', 'status', 'transactionId'] as const;
 
-  if (!signature) {
-    logWarn('Missing webhook signature');
-    return false;
-  }
-
-  try {
-    const expectedSignature = createHmac('sha256', key)
-      .update(payload)
-      .digest('hex');
-
-    // Convert to buffers for timing-safe comparison
-    const sigBuffer = Buffer.from(signature.toLowerCase(), 'utf8');
-    const expectedBuffer = Buffer.from(expectedSignature.toLowerCase(), 'utf8');
-
-    // timingSafeEqual requires same-length buffers
-    // Expected signature is always 64 hex chars; if received differs, it's invalid
-    if (sigBuffer.length !== expectedBuffer.length) {
-      return false;
-    }
-
-    return timingSafeEqual(sigBuffer, expectedBuffer);
-  } catch (err) {
-    logError('Signature verification error', err);
-    return false;
-  }
+/**
+ * Build the signature payload exactly as documented by Kashier
+ * (https://developers.kashier.io/docs/webhooks, "Verify the signature"):
+ *   1. sort data.signatureKeys alphabetically
+ *   2. take each key's value from `data`, URL-encode only the value
+ *   3. join as key=value pairs with '&'
+ * Returns null when signatureKeys is missing or malformed.
+ */
+export function buildKashierSignaturePayload(data: Record<string, unknown>): string | null {
+  const keys = data.signatureKeys;
+  if (!Array.isArray(keys) || keys.length === 0 || keys.some((k) => typeof k !== 'string' || !k)) return null;
+  return [...(keys as string[])]
+    .sort()
+    .filter((k) => data[k] !== undefined)
+    .map((k) => (data[k] === null ? k : `${k}=${encodeSignatureValue(data[k])}`))
+    .join('&');
 }
 
+/**
+ * Verify a Kashier webhook (`x-kashier-signature` header).
+ * HMAC-SHA256 of the documented signature payload, keyed with the
+ * **Payment API Key** (KASHIER_PAYMENT_API_KEY, not the Secret Key), compared
+ * in constant time. Also requires that the fields RAWAQA relies on are signed,
+ * so an attacker cannot change an unsigned amount or status.
+ */
+export function verifyKashierWebhookSignature(
+  data: Record<string, unknown>,
+  signature: string | undefined,
+  paymentApiKey?: string
+): boolean {
+  const key = paymentApiKey || getKashierConfig().paymentApiKey;
+  if (!key) {
+    logError('KASHIER_PAYMENT_API_KEY not configured; webhook rejected', new Error('Missing configuration'));
+    return false;
+  }
+  if (!signature || !/^[0-9a-fA-F]{64}$/.test(signature)) return false;
+
+  const keys = Array.isArray(data.signatureKeys) ? (data.signatureKeys as unknown[]) : [];
+  if (!REQUIRED_SIGNED_FIELDS.every((f) => keys.includes(f))) {
+    logWarn('Kashier webhook rejected: required fields are not covered by the signature');
+    return false;
+  }
+
+  const payload = buildKashierSignaturePayload(data);
+  if (!payload) return false;
+
+  const expected = createHmac('sha256', key).update(payload).digest();
+  const received = Buffer.from(signature.toLowerCase(), 'hex');
+  return received.length === expected.length && timingSafeEqual(received, expected);
+}
+
+/**
+ * Normalise Kashier's `{ event, data }` webhook into the internal payload used by
+ * processWebhook(). The outcome comes from `data.status`; the event tells which
+ * operation it was. Unsupported combinations map to an unknown status, which
+ * processWebhook acknowledges and records as ignored.
+ */
+export function normalizeKashierWebhook(body: unknown): KashierWebhookPayload | null {
+  if (!body || typeof body !== 'object') return null;
+  const { event, data } = body as { event?: unknown; data?: unknown };
+  if (!data || typeof data !== 'object') return null;
+  const d = data as Record<string, unknown>;
+  const status = typeof d.status === 'string' ? d.status.toUpperCase() : '';
+  const op = typeof event === 'string' ? event.toLowerCase() : 'pay';
+  if (typeof d.merchantOrderId !== 'string' || typeof d.transactionId !== 'string' || !status) return null;
+
+  let paymentStatus: string;
+  if (op === 'pay' || op === 'capture') paymentStatus = status;                          // SUCCESS | FAILURE | PENDING
+  else if (op === 'reject') paymentStatus = status === 'SUCCESS' ? 'FAILURE' : `REJECT_${status}`;
+  else if (op === 'refund') paymentStatus = status === 'SUCCESS' ? 'REFUNDED' : `REFUND_${status}`;
+  else if (op === 'void') paymentStatus = status === 'SUCCESS' ? 'VOIDED' : `VOID_${status}`;
+  else paymentStatus = `${op.toUpperCase()}_${status}`;                                  // authorize, partial_refund, reversal → ignored
+
+  return {
+    merchantOrderId: d.merchantOrderId,
+    transactionId: d.transactionId,
+    paymentStatus,
+    amount: Number(d.amount),
+    currency: typeof d.currency === 'string' ? d.currency.toUpperCase() : '',
+    paymentMethod: typeof d.method === 'string' ? d.method : undefined,
+    event: op,
+  };
+}
 // ─── Payment Session Creation ──────────────────────────────────────────────────
 
 /**

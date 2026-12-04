@@ -3,6 +3,8 @@ import {
   registerUser,
   loginUser,
   googleAuth,
+  linkGoogleAccount,
+  GoogleLinkRequiredError,
   refreshTokens,
   logoutCurrentDevice,
   logoutAllDevices,
@@ -11,6 +13,24 @@ import {
 } from '../services/auth.service';
 import { logError } from '../config/logger';
 import { env } from '../config/env';
+import { getAccessTokenExpiryMs, getRefreshTokenExpiryMs } from '../utils/jwt';
+import {
+  createGoogleChallenge,
+  GOOGLE_BINDING_COOKIE,
+  GOOGLE_CHALLENGE_TTL_MS,
+} from '../services/auth-challenge.service';
+
+// Cookie flags shared by auth cookies (same policy as the token cookies).
+const baseCookieOptions = () => {
+  const isProd = env.NODE_ENV === 'production';
+  return {
+    httpOnly: true,
+    secure: isProd ? true : env.COOKIE_SECURE,
+    sameSite: (isProd ? 'none' : env.COOKIE_SAME_SITE) as 'strict' | 'lax' | 'none',
+    path: '/',
+    ...(env.COOKIE_DOMAIN ? { domain: env.COOKIE_DOMAIN } : {}),
+  };
+};
 
 // Extract device info from request
 const getDeviceInfo = (req: Request): IDeviceInfo => {
@@ -36,16 +56,18 @@ const setTokenCookies = (
     ...(env.COOKIE_DOMAIN ? { domain: env.COOKIE_DOMAIN } : {}),
   };
 
-  // Access token cookie (24 hours)
+  // Cookie lifetimes equal the token lifetimes (F-19): a cookie must never
+  // outlive the credential it carries.
   res.cookie('accessToken', accessToken, {
     ...cookieOptions,
-    maxAge: 24 * 60 * 60 * 1000,
+    path: '/',
+    maxAge: getAccessTokenExpiryMs(),
   });
 
-  // Refresh token cookie (30 days)
   res.cookie('refreshToken', refreshToken, {
     ...cookieOptions,
-    maxAge: 30 * 24 * 60 * 60 * 1000,
+    path: '/',
+    maxAge: getRefreshTokenExpiryMs(),
   });
 };
 
@@ -59,8 +81,8 @@ const clearTokenCookies = (res: Response): void => {
     ...(env.COOKIE_DOMAIN ? { domain: env.COOKIE_DOMAIN } : {}),
   };
 
-  res.clearCookie('accessToken', cookieOptions);
-  res.clearCookie('refreshToken', cookieOptions);
+  res.clearCookie('accessToken', { ...cookieOptions, path: '/' });
+  res.clearCookie('refreshToken', { ...cookieOptions, path: '/' });
 };
 
 /**
@@ -138,7 +160,7 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       data: {
         user: result.user,
         accessToken: result.accessToken,
-        refreshToken: result.refreshToken,
+        // refreshToken is delivered only as an httpOnly cookie (F-18)
       },
     });
   } catch (error) {
@@ -165,14 +187,51 @@ export const login = async (req: Request, res: Response): Promise<void> => {
 };
 
 /**
+ * POST /api/auth/google/nonce
+ * Issue a single-use OIDC nonce for Google sign-in and bind it to this browser
+ * with an httpOnly cookie. The nonce is passed to Google Identity Services and
+ * comes back inside the signed ID token.
+ */
+export const googleNonce = async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const challenge = await createGoogleChallenge();
+    res.cookie(GOOGLE_BINDING_COOKIE, challenge.bindingSecret, {
+      ...baseCookieOptions(),
+      maxAge: GOOGLE_CHALLENGE_TTL_MS,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({
+      success: true,
+      // The binding secret is also returned so the page can send it back in the
+      // X-Google-Binding header when the browser blocks the cross-site cookie (Safari ITP).
+      data: { nonce: challenge.nonce, binding: challenge.bindingSecret, expiresAt: challenge.expiresAt.toISOString() },
+    });
+  } catch (error) {
+    logError('Google nonce issue error', error);
+    res.status(500).json({
+      success: false,
+      error: 'Internal Server Error',
+      message: 'Failed to start Google sign-in',
+    });
+  }
+};
+
+/**
  * POST /api/auth/google
- * Authenticate with Google credential token
+ * Authenticate with a Google ID token (credential). Requires the binding cookie
+ * set by POST /api/auth/google/nonce unless GOOGLE_NONCE_REQUIRED=false.
  */
 export const googleLogin = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const { credential } = req.body;
+  const headerBinding = req.headers['x-google-binding'];
+  const bindingSecret: string | undefined =
+    req.cookies?.[GOOGLE_BINDING_COOKIE] || (typeof headerBinding === 'string' ? headerBinding : undefined);
+  // The challenge is single use: always clear the binding cookie after an attempt.
+  res.clearCookie(GOOGLE_BINDING_COOKIE, baseCookieOptions());
 
-    if (!credential) {
+  try {
+    const { credential } = req.body ?? {};
+
+    if (!credential || typeof credential !== 'string') {
       res.status(400).json({
         success: false,
         error: 'Bad Request',
@@ -182,9 +241,9 @@ export const googleLogin = async (req: Request, res: Response): Promise<void> =>
     }
 
     const deviceInfo = getDeviceInfo(req);
-    const result = await googleAuth(credential, deviceInfo);
+    const result = await googleAuth(credential, deviceInfo, { bindingSecret });
 
-    // Set cookies
+    // Set cookies only after the user and session were created successfully
     setTokenCookies(res, result.accessToken, result.refreshToken);
 
     res.status(200).json({
@@ -193,17 +252,28 @@ export const googleLogin = async (req: Request, res: Response): Promise<void> =>
       data: {
         user: result.user,
         accessToken: result.accessToken,
-        refreshToken: result.refreshToken,
+        // refreshToken is delivered only as an httpOnly cookie (F-18)
       },
     });
   } catch (error) {
     logError('Google login error', error);
 
+    if (error instanceof GoogleLinkRequiredError) {
+      res.status(409).json({
+        success: false,
+        error: 'Conflict',
+        code: error.code,
+        message: error.message,
+      });
+      return;
+    }
+
     if (
       error instanceof Error &&
       (error.message.includes('Invalid') ||
         error.message.includes('expired') ||
-        error.message.includes('deactivated'))
+        error.message.includes('deactivated') ||
+        error.message.includes('not configured'))
     ) {
       res.status(401).json({
         success: false,
@@ -221,6 +291,42 @@ export const googleLogin = async (req: Request, res: Response): Promise<void> =>
   }
 };
 
+/**
+ * POST /api/auth/google/link
+ * Explicitly link a Google identity to the signed-in account (F-07). Requires an
+ * authenticated session AND a fresh nonce-bound Google ID token.
+ */
+export const googleLink = async (req: Request, res: Response): Promise<void> => {
+  const headerBinding = req.headers['x-google-binding'];
+  const bindingSecret: string | undefined =
+    req.cookies?.[GOOGLE_BINDING_COOKIE] || (typeof headerBinding === 'string' ? headerBinding : undefined);
+  res.clearCookie(GOOGLE_BINDING_COOKIE, baseCookieOptions());
+  try {
+    if (!req.user) {
+      res.status(401).json({ success: false, error: 'Unauthorized', message: 'Authentication required' });
+      return;
+    }
+    const { credential } = req.body ?? {};
+    if (!credential || typeof credential !== 'string') {
+      res.status(400).json({ success: false, error: 'Bad Request', message: 'Google credential token is required' });
+      return;
+    }
+    await linkGoogleAccount(req.user.userId, credential, { bindingSecret });
+    res.status(200).json({ success: true, message: 'Google account linked' });
+  } catch (error) {
+    logError('Google link error', error);
+    const message = error instanceof Error ? error.message : '';
+    if (message.includes('conflict')) {
+      res.status(409).json({ success: false, error: 'Conflict', message });
+      return;
+    }
+    if (message.includes('Invalid') || message.includes('not configured')) {
+      res.status(401).json({ success: false, error: 'Unauthorized', message });
+      return;
+    }
+    res.status(500).json({ success: false, error: 'Internal Server Error', message: 'Failed to link Google account' });
+  }
+};
 /**
  * POST /api/auth/refresh
  * Refresh access token
@@ -250,11 +356,22 @@ export const refresh = async (req: Request, res: Response): Promise<void> => {
       message: 'Token refreshed successfully',
       data: {
         accessToken: tokens.accessToken,
-        refreshToken: tokens.refreshToken,
+        // refreshToken is delivered only as an httpOnly cookie (F-18)
       },
     });
   } catch (error) {
     logError('Refresh token error', error);
+
+    // Lost a concurrent rotation race: the winning request already set fresh
+    // cookies, so do NOT clear them here (that would log the user out).
+    if (error instanceof Error && error.message.includes('already rotated')) {
+      res.status(409).json({
+        success: false,
+        error: 'Conflict',
+        message: 'Token was refreshed by a concurrent request; retry with the current cookie',
+      });
+      return;
+    }
 
     if (
       error instanceof Error &&

@@ -30,11 +30,11 @@
 **RAWAQA** is a full-stack e-commerce platform for the Egyptian market specialising in premium bean bag chairs.
 
 - **Arabic / English** bilingual with full RTL/LTR support
-- **Cloudflare Workers** backend with zero cold starts
+- **Cloudflare Workers** backend (Express app served through the `cloudflare:node` bridge)
 - **Neon PostgreSQL** with Prisma ORM
-- **Vercel** frontend with ISR
-- **Cloudinary** image storage with direct browser upload
-- **Cash on Delivery** checkout with inventory protection
+- **Vercel** frontend (Next.js 15; ISR with `revalidate = 60` on the home and shop pages)
+- **Cloudinary** image storage (admin browser uploads straight to Cloudinary with an unsigned preset)
+- **Cash on Delivery** and **Kashier** (test mode) checkout with atomic inventory reservation
 
 ---
 
@@ -115,8 +115,8 @@ All CSS custom properties transition smoothly (280 ms) when switching between th
 
 ```
 ┌─────────────────────────────────────┐
-│     Next.js 15.5.26 (App Router)         │
-│     Vercel — ISR revalidate 60s     │
+│     Next.js 15.5.26 (App Router)    │
+│     Vercel                          │
 └──────────────────┬──────────────────┘
                    │ HTTPS / REST
                    ▼
@@ -131,7 +131,11 @@ All CSS custom properties transition smoothly (280 ms) when switching between th
 └─────────────────────────────────────┘
 ```
 
-**Image uploads** go directly from the browser to **Cloudinary** (unsigned preset) — bypassing the Worker to avoid `multipart/form-data` limitations.
+**Image uploads.** The admin product and category forms send images directly from the browser to **Cloudinary** (unsigned preset) and then save the returned URLs through the API. This bypasses the Worker. The server-side upload routes (`/api/upload/*`, multer + Cloudinary SDK) exist but run only on a Node host, not on the Worker.
+
+**Background jobs** (order and payment emails/SMS, Odoo sync, expiry of unpaid Kashier orders) run in a separate Cloudflare jobs Worker using Cloudflare Queues (with a dead-letter queue) and Cron Triggers, fed by a transactional outbox. Configured and unit-tested; not yet deployed. See [docs/architecture/background-jobs.md](docs/architecture/background-jobs.md).
+
+For the verified request lifecycle, database model and payment flow read [docs/architecture/overview.md](docs/architecture/overview.md).
 
 ---
 
@@ -144,24 +148,25 @@ All CSS custom properties transition smoothly (280 ms) when switching between th
 | Next.js 15.5.26 | React framework, App Router, ISR |
 | React 19 | UI library |
 | TypeScript | Type safety |
-| Tailwind CSS | Utility styling |
+| Tailwind CSS 3.4 | Utility styling |
 | next-intl | Arabic / English i18n |
-| Cairo | Arabic typography |
+| IBM Plex Sans Arabic | Arabic typography (`src/lib/fonts.ts`) |
 | Fraunces | Display headings |
 | Manrope | Interface body text |
-| Cloudinary | Direct browser image upload |
+| Cloudinary (REST upload) | Direct browser image upload |
 
 ### Backend
 
 | Tech | Purpose |
 |---|---|
 | Cloudflare Workers | Serverless edge runtime |
-| Express (via Hono adapter) | REST API |
+| Express 4 | REST API (served on Workers through `cloudflare:node` `httpServerHandler`; Hono is not used) |
 | TypeScript | Type safety |
-| Prisma 7 | ORM |
-| Neon PostgreSQL | Database |
-| JWT | Auth tokens |
-| Zod | Input validation |
+| Prisma 7.10 | ORM (talks to PostgreSQL; it is not the database) |
+| Neon PostgreSQL | Database (via `@prisma/adapter-neon`) |
+| JWT + httpOnly cookies, bcryptjs | Authentication |
+| Zod, express-validator, `xss` | Input validation and sanitisation |
+| helmet, express-rate-limit | Security headers, rate limiting |
 
 ---
 
@@ -188,13 +193,15 @@ Classic Gold (default) · Imperial Emerald · Sapphire Midnight · Tuscan Terrac
 # Frontend
 cd frontend
 npm install
-cp .env.local.example .env.local   # set NEXT_PUBLIC_API_URL
+# create frontend/.env.local yourself (no example file is tracked); set NEXT_PUBLIC_API_URL
 npm run dev                         # http://localhost:3000
 
 # Backend
 cd backend
 npm install
-cp .env.example .env               # set DATABASE_URL, JWT secrets
+# create backend/.env yourself (no example file is tracked); set DATABASE_URL, JWT secrets
+npm run db:generate                 # generate the Prisma client
+npm run db:migrate:deploy           # apply migrations (see docs/database/migration-drift.md)
 npm run dev                         # http://localhost:10000
 ```
 
@@ -203,7 +210,7 @@ npm run dev                         # http://localhost:10000
 **Frontend** (`frontend/.env.local`)
 ```env
 NEXT_PUBLIC_API_URL=http://localhost:10000/api
-NEXT_PUBLIC_GOOGLE_CLIENT_ID=your-google-client-id
+NEXT_PUBLIC_GOOGLE_CLIENT_ID=your-google-client-id   # must equal backend GOOGLE_CLIENT_ID
 NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME=your-cloud-name
 NEXT_PUBLIC_CLOUDINARY_UPLOAD_PRESET=your-unsigned-preset
 ```
@@ -213,6 +220,7 @@ NEXT_PUBLIC_CLOUDINARY_UPLOAD_PRESET=your-unsigned-preset
 DATABASE_URL=postgresql://...
 JWT_ACCESS_SECRET=...
 JWT_REFRESH_SECRET=...
+GOOGLE_CLIENT_ID=your-google-client-id   # required for Google sign-in
 CLOUDINARY_ENABLED=true
 CLOUDINARY_CLOUD_NAME=...
 CLOUDINARY_API_KEY=...
@@ -245,9 +253,13 @@ RAWAQA/
 │       ├── repositories/
 │       ├── routes/
 │       ├── middleware/
-│       └── workers/           # outbox, auto-cancel
+│       ├── workers/           # outbox, auto-cancel, inventory-reconciliation (Node only)
+│       ├── worker.ts          # Cloudflare Worker entry
+│       └── server.ts          # Node entry
+│   ├── prisma/                # schema.prisma, migrations, seed
+│   └── wrangler.toml          # Worker configuration
 │
-├── docs/                      # architecture, API, deployment docs
+├── docs/                      # documentation (start at docs/README.md)
 └── README.md
 ```
 
@@ -257,12 +269,14 @@ RAWAQA/
 
 - Server-side price validation — browser values never trusted
 - Atomic inventory reservation — no overselling
-- JWT access (15 min) + refresh (7 days) rotation
-- Rate limiting on auth endpoints (Cloudflare IP-aware)
+- JWT access + refresh tokens with refresh rotation and replay detection. Lifetimes come from `JWT_ACCESS_EXPIRES_IN` / `JWT_REFRESH_EXPIRES_IN` (`15m` / `7d` in `wrangler.toml`; code defaults are `24h` / `30d`; cookie `maxAge` is fixed at 24 h / 30 d)
+- Rate limiting: global limiter plus a stricter limiter on login, register, Google sign-in and password reset (per isolate on Workers, not a global counter)
+- Google sign-in verifies the Google ID token signature, issuer, audience and verified email
+- Order-ownership checks on payment endpoints (unit-tested); Origin/Referer CSRF check; Kashier webhook HMAC verification
 - Ownership checks on all customer resources
 - Idempotency keys on order creation
-- Zod schema validation on all API inputs
-- CORS restricted to production origin
+- Zod schema validation on most API inputs
+- CORS restricted to an allow-list of origins
 
 ---
 
@@ -274,7 +288,7 @@ RAWAQA/
 | **Cloudflare Workers** | Backend edge runtime |
 | **Neon** | PostgreSQL serverless DB |
 | **Cloudinary** | Image CDN + upload |
-| **Render** (fallback) | Node.js backend alternative |
+| **Node host** (optional) | Needed for background workers and server-side uploads. `render.yaml.legacy` is an archived Render config. No current Node host is verified |
 
 ---
 
@@ -284,14 +298,16 @@ The presence of integration code does not by itself mean the external service is
 
 | Integration | Code evidence | Production status |
 |---|---|---|
-| Kashier | Payment service + webhook handling | Test-mode integration; do not treat as live payments |
-| Odoo | Odoo service and order mapping fields | Production sync not verified |
+| Kashier | Session creation, webhook with HMAC check, idempotent payment state machine, ownership checks | `KASHIER_MODE` defaults to `test`. Live payments are not shown to be active |
+| Odoo | JSON-RPC client; order push, status push and inventory pull hooks | Disabled (`ODOO_SYNC_ENABLED=false`). No product sync. Not verified against a real Odoo |
 | SMS / Vonage | SMS service and SDK dependency | Provider activation and delivery not verified |
 | Background workers | Outbox, auto-cancel and inventory reconciliation worker files | Continuous production execution not verified |
-| Cloudinary | Upload and media integration code | Depends on environment configuration |
+| Cloudinary | Browser direct upload + server SDK upload/delete | In use by design; credentials and preset not verified |
+| Cloudflare R2 | Storage client, upload endpoint, frontend switch, resumable migration with checksum verification and rollback | Implemented and unit-tested; **not cut over** (no bucket/credentials yet). Cloudinary remains in use |
+| Cloudflare Workers | Entry, bundler, `wrangler.toml` | Configured; live deployment not verified |
 | Sentry | SDK and initialization code | Depends on DSN and environment configuration |
 
-See [Team Guide — Current Status](docs/team-guide/STATUS-AND-GLOSSARY.md) for non-technical explanations and verification checklist.
+See [Team Guide — Current Status](docs/team/STATUS-AND-GLOSSARY.md) for non-technical explanations and the [integration status](docs/project-status/integration-status.md) for per-component detail.
 
 ## 🗺️ Roadmap
 
@@ -309,8 +325,9 @@ The roadmap is maintained separately from implementation status. Do not infer th
 
 ## 📘 Documentation
 
-- [Team onboarding guide (Arabic)](docs/team-guide/README.md) — designed for non-technical team members.
-- [Full technical documentation](docs/README.md) — developer and engineering reference.
+- [Team onboarding guide (Arabic)](docs/team/README.md) — designed for non-technical team members.
+- [Full technical documentation](docs/README.md) — entry point for developers, with verified architecture, API reference, security and deployment guides.
+- [Implementation status](docs/project-status/implementation-status.md) and [remaining work](docs/project-status/remaining-work.md).
 - [Project website](https://rawaqa-ruby.vercel.app/ar).
 
 ---

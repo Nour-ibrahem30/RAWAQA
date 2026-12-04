@@ -20,8 +20,10 @@ class InventoryReconciliationWorker {
     if (this.isRunning) { logInfo('Inventory reconciliation worker already running'); return; }
     this.isRunning = true;
     logInfo('Starting inventory reconciliation worker');
-    this.reconcile();
-    this.intervalId = setInterval(() => this.reconcile(), this.intervalMs);
+    this.reconcile().catch((err) => logError('Inventory reconciliation run failed', err));
+    this.intervalId = setInterval(() => {
+      this.reconcile().catch((err) => logError('Inventory reconciliation run failed', err));
+    }, this.intervalMs);
   }
 
   stop(): void {
@@ -31,8 +33,8 @@ class InventoryReconciliationWorker {
     if (this.intervalId) { clearInterval(this.intervalId); this.intervalId = null; }
   }
 
-  private async reconcile(): Promise<void> {
-    if (!this.isRunning) return;
+  private async reconcile(force = false): Promise<void> {
+    if (!this.isRunning && !force) return;
     if (!process.env.DATABASE_URL) {
       logWarn('Inventory reconciliation skipped - PostgreSQL not configured');
       return;
@@ -155,9 +157,10 @@ class InventoryReconciliationWorker {
     });
   }
 
+  /** Run once regardless of the Node scheduler (used by the Cloudflare cron trigger). */
   async triggerReconciliation(): Promise<void> {
     logInfo('Manual reconciliation triggered');
-    await this.reconcile();
+    await this.reconcile(true);
   }
 }
 

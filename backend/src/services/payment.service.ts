@@ -25,7 +25,9 @@ import {
   computeWebhookFingerprint,
   KashierWebhookPayload,
   CreateSessionResponse,
+  buildPaymentUrl,
 } from './kashier.service';
+import { writeAudit, SYSTEM_WEBHOOK } from './order-lifecycle';
 
 // ─── Status Ordering (Monotonic State Machine) ─────────────────────────────────
 
@@ -124,6 +126,23 @@ export interface WebhookResult {
   status: 'processed' | 'duplicate' | 'no_change' | 'stale' | 'conflict' | 'not_found' | 'invalid';
   httpCode: number;
   message?: string;
+}
+
+/**
+ * Public base URL Kashier calls back (F-09). Kashier requires a publicly
+ * reachable endpoint ("localhost or anything behind auth won't work"), so in
+ * production a missing, non-https or loopback SERVER_URL is a configuration
+ * error, never a silent localhost fallback.
+ */
+export function resolveWebhookBaseUrl(): string {
+  const raw = env.SERVER_URL;
+  if (env.NODE_ENV !== 'production') return (raw || 'http://localhost:4000').replace(/\/+$/, '');
+  if (!raw) throw new PaymentError('SERVER_URL is not configured; cannot create a Kashier session', 'CONFIG_ERROR');
+  const url = new URL(raw);
+  if (url.protocol !== 'https:' || ['localhost', '127.0.0.1', '::1'].includes(url.hostname)) {
+    throw new PaymentError('SERVER_URL must be a public https URL', 'CONFIG_ERROR');
+  }
+  return url.origin + url.pathname.replace(/\/+$/, '');
 }
 
 // ─── Payment Attempt Creation ──────────────────────────────────────────────────
@@ -227,7 +246,8 @@ export async function createPaymentSessionForOrder(
 
   // If existing payment already has a session, return it
   if (isExisting && payment.kashierSessionId) {
-    const paymentUrl = `https://test-checkout.kashier.io/?sessionId=${payment.kashierSessionId}`;
+    // Resume with the exact URL Kashier returned; fall back to the mode-aware builder.
+    const paymentUrl = payment.kashierSessionUrl || buildPaymentUrl(payment.kashierSessionId);
     return {
       paymentId: payment.id,
       paymentUrl,
@@ -246,8 +266,8 @@ export async function createPaymentSessionForOrder(
   }
 
   // 3. Build URLs
-  const clientUrl = env.CLIENT_URL || 'http://localhost:3000';
-  const serverUrl = env.SERVER_URL || 'http://localhost:4000';
+  const clientUrl = env.CLIENT_URL;
+  const serverUrl = resolveWebhookBaseUrl();
   const successUrl = `${clientUrl}/checkout/success?orderId=${orderId}`;
   const failureUrl = `${clientUrl}/checkout/failure?orderId=${orderId}`;
   const webhookUrl = `${serverUrl}/api/webhooks/kashier`;
@@ -288,7 +308,7 @@ export async function createPaymentSessionForOrder(
   // 5. Update payment with session ID
   await prisma.payment.update({
     where: { id: payment.id },
-    data: { kashierSessionId: kashierResponse.sessionId },
+    data: { kashierSessionId: kashierResponse.sessionId, kashierSessionUrl: kashierResponse.paymentUrl },
   });
 
   logInfo('Payment session created', {
@@ -355,8 +375,16 @@ export async function processWebhook(
     `;
 
     if (!paymentRows || paymentRows.length === 0) {
-      logWarn('Payment not found for webhook', { merchantOrderId });
-      return { status: 'not_found', httpCode: 404, message: 'Payment not found' };
+      // F-08: a validly SIGNED event for a payment we do not know will never
+      // succeed on retry (404 made Kashier retry until its window closed).
+      // Acknowledge it and log at error level; Kashier keeps the delivery
+      // record and can resend it from the dashboard after investigation.
+      logError('Signed Kashier webhook for unknown payment (acknowledged, needs investigation)', new Error('payment not found'), {
+        merchantOrderId,
+        transactionId,
+        paymentStatus,
+      });
+      return { status: 'not_found', httpCode: 200, message: 'Payment not found' };
     }
 
     const currentPayment = paymentRows[0]!;
@@ -373,6 +401,14 @@ export async function processWebhook(
       // Record event but don't process
       await recordWebhookEvent(tx, fingerprint, currentPayment.id, event, true, 'amount_mismatch');
       return { status: 'invalid', httpCode: 200, message: 'Amount mismatch' };
+    }
+
+    // 3b. Validate currency (sessions are always created in EGP)
+    const receivedCurrency = String(event.currency || '').toUpperCase();
+    if (receivedCurrency !== 'EGP') {
+      logError('Currency mismatch in webhook', { received: receivedCurrency || '(missing)', merchantOrderId });
+      await recordWebhookEvent(tx, fingerprint, currentPayment.id, event, true, 'currency_mismatch');
+      return { status: 'invalid', httpCode: 200, message: 'Currency mismatch' };
     }
 
     // 4. Validate transition
@@ -408,7 +444,8 @@ export async function processWebhook(
 
     // 7. Perform status-specific operations
     if (newStatus === 'paid') {
-      // SUCCESS: Update payment and order status
+      // SUCCESS. The money was captured, so the payment row is always recorded
+      // as paid. What happens to the ORDER depends on its state (F-03):
       await tx.payment.update({
         where: { id: currentPayment.id },
         data: {
@@ -418,13 +455,12 @@ export async function processWebhook(
         },
       });
 
-      await tx.order.update({
-        where: { id: currentPayment.orderId },
-        data: {
-          paymentStatus: 'paid',
-          status: 'confirmed',
-        },
-      });
+      const outcome = await applyPaidToOrder(tx, currentOrder, orderItems, currentPayment.id, transactionId);
+      if (outcome !== 'confirmed') {
+        await recordWebhookEvent(tx, fingerprint, currentPayment.id, event, false, outcome);
+        logWarn('Payment SUCCESS needs manual review', { paymentId: currentPayment.id, orderId: currentOrder.id, outcome });
+        return { status: 'processed', httpCode: 200, message: `Payment recorded (${outcome})` };
+      }
 
       // Stock remains RESERVED (consistent with COD - commitStock at delivery)
       // Create outbox event
@@ -451,7 +487,19 @@ export async function processWebhook(
       });
 
     } else if (newStatus === 'failed' || newStatus === 'expired') {
-      // FAILURE/EXPIRED: Only process if order not already paid
+      // FAILURE/EXPIRED of one attempt. The order is cancelled (and its stock
+      // released) only if it is still awaiting payment and no OTHER attempt is
+      // still pending (NEW-04: a late FAILURE of an old attempt used to cancel
+      // an order the customer was paying with a newer attempt).
+      const otherPending = await tx.payment.count({
+        where: { orderId: currentOrder.id, status: 'pending', id: { not: currentPayment.id } },
+      });
+      const awaitingPayment = currentOrder.status === 'pending' || currentOrder.status === 'pending_payment';
+      if (currentOrder.paymentStatus !== 'paid' && (!awaitingPayment || otherPending > 0)) {
+        await tx.payment.update({ where: { id: currentPayment.id }, data: { status: newStatus, failedAt: new Date() } });
+        await recordWebhookEvent(tx, fingerprint, currentPayment.id, event, false, otherPending > 0 ? 'attempt_failed_other_pending' : 'attempt_failed_order_not_awaiting');
+        return { status: 'processed', httpCode: 200, message: 'Payment attempt failed; order unchanged' };
+      }
       if (currentOrder.paymentStatus !== 'paid') {
         await tx.payment.update({
           where: { id: currentPayment.id },
@@ -544,6 +592,77 @@ export async function processWebhook(
     return { status: 'processed', httpCode: 200, message: 'Event processed successfully' };
 
   }, { timeout: 30000 });
+}
+
+export type PaidOutcome = 'confirmed' | 'recorded_order_progressed' | 'review_duplicate_payment' | 'review_late_payment_no_stock';
+
+/**
+ * Apply a verified SUCCESS to the order (F-03). Runs inside the webhook
+ * transaction with the order row locked FOR UPDATE.
+ *  - pending / pending_payment          -> confirmed + paid (normal)
+ *  - cancelled (expired/failed before)  -> re-reserve every item atomically:
+ *        all reserved -> confirmed + paid ('confirmed')
+ *        any missing  -> order stays cancelled, paymentStatus=paid,
+ *                        RefundRequired + PaymentRequiresReview events
+ *  - already paid by another attempt    -> order unchanged; review event
+ *  - any other state                    -> paymentStatus=paid only
+ * An order is never confirmed without its stock secured.
+ */
+async function applyPaidToOrder(
+  tx: Prisma.TransactionClient,
+  order: Order,
+  items: Array<{ id: string; productId: string | null; quantity: number; inventoryReserved: boolean }>,
+  paymentId: string,
+  transactionId: string
+): Promise<PaidOutcome> {
+  const review = async (outcome: PaidOutcome, refund: boolean) => {
+    const payload = { orderId: order.id, orderNumber: order.orderNumber, paymentId, transactionId, reason: outcome };
+    await outboxRepository.createEvent({ aggregateType: 'Order', aggregateId: order.id, eventType: 'PaymentRequiresReview', payload }, tx);
+    if (refund) {
+      await outboxRepository.createEvent({ aggregateType: 'Order', aggregateId: order.id, eventType: 'RefundRequired', payload }, tx);
+    }
+  };
+
+  if (order.paymentStatus === 'paid') {
+    await review('review_duplicate_payment', true);
+    await writeAudit(tx, { actor: SYSTEM_WEBHOOK, action: 'payment.duplicate', targetType: 'Order', targetId: order.id, before: order as any, after: order as any, reason: `payment ${paymentId}` });
+    return 'review_duplicate_payment';
+  }
+
+  if (order.status === 'cancelled') {
+    const reservedNow: Array<{ productId: string; quantity: number }> = [];
+    let ok = true;
+    for (const item of items) {
+      if (item.inventoryReserved) continue;
+      if (!item.productId || !(await productRepository.reserveStock(item.productId, item.quantity, tx))) {
+        ok = false;
+        break;
+      }
+      reservedNow.push({ productId: item.productId, quantity: item.quantity });
+    }
+    if (!ok) {
+      for (const r of reservedNow) await productRepository.releaseStock(r.productId, r.quantity, tx);
+      await tx.order.update({ where: { id: order.id }, data: { paymentStatus: 'paid' } });
+      await review('review_late_payment_no_stock', true);
+      await writeAudit(tx, { actor: SYSTEM_WEBHOOK, action: 'payment.late_no_stock', targetType: 'Order', targetId: order.id, before: order as any, after: { status: 'cancelled', paymentStatus: 'paid' }, reason: `payment ${paymentId}` });
+      return 'review_late_payment_no_stock';
+    }
+    await tx.orderItem.updateMany({ where: { orderId: order.id }, data: { inventoryReserved: true, reservedAt: new Date() } });
+    await tx.order.update({
+      where: { id: order.id },
+      data: { paymentStatus: 'paid', status: 'confirmed', cancelReason: null, cancelledAt: null },
+    });
+    await writeAudit(tx, { actor: SYSTEM_WEBHOOK, action: 'payment.late_restocked', targetType: 'Order', targetId: order.id, before: order as any, after: { status: 'confirmed', paymentStatus: 'paid' }, reason: `payment ${paymentId}` });
+    return 'confirmed';
+  }
+
+  if (order.status === 'pending' || order.status === 'pending_payment') {
+    await tx.order.update({ where: { id: order.id }, data: { paymentStatus: 'paid', status: 'confirmed' } });
+    return 'confirmed';
+  }
+
+  await tx.order.update({ where: { id: order.id }, data: { paymentStatus: 'paid' } });
+  return 'recorded_order_progressed';
 }
 
 /**

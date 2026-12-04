@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import type { Cart, CartItem } from '@/lib/types';
 import { STATIC_PRODUCTS } from '@/lib/staticProducts';
 import { cartApi, productsApi } from '@/lib/api';
+import { getAccessToken } from '@/lib/auth-token';
 
 const STORAGE_KEY = 'rawaqa_cart';
 
@@ -54,7 +55,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const fetchCart = useCallback(async () => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('accessToken') : null;
+    const token = typeof window !== 'undefined' ? getAccessToken() : null;
     if (!token) { setItems(loadItems()); return; }
     try {
       setIsLoading(true);
@@ -124,7 +125,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       } catch {}
     }
 
-    const token = typeof window !== 'undefined' ? localStorage.getItem('accessToken') : null;
+    const token = typeof window !== 'undefined' ? getAccessToken() : null;
 
     // Try backend first if logged in
     if (token) {
@@ -218,7 +219,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
 
   const updateItem = useCallback(async (productId: string, quantity: number) => {
     if (quantity < 1) return;
-    const token = typeof window !== 'undefined' ? localStorage.getItem('accessToken') : null;
+    const token = typeof window !== 'undefined' ? getAccessToken() : null;
     if (token) {
       try { await cartApi.update(productId, quantity); await fetchCart(); return; } catch {}
     }
@@ -232,7 +233,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   }, [fetchCart]);
 
   const removeItem = useCallback(async (productId: string) => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('accessToken') : null;
+    const token = typeof window !== 'undefined' ? getAccessToken() : null;
     if (token) {
       try { await cartApi.remove(productId); await fetchCart(); return; } catch {}
     }
@@ -244,7 +245,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   }, [fetchCart]);
 
   const clearCart = useCallback(async () => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('accessToken') : null;
+    const token = typeof window !== 'undefined' ? getAccessToken() : null;
     if (token) { try { await cartApi.clear(); } catch {} }
     persist([]);
     mergedRef.current = false;

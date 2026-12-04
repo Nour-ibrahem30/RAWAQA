@@ -4,6 +4,8 @@ import {
   register,
   login,
   googleLogin,
+  googleLink,
+  googleNonce,
   refresh,
   logout,
   logoutAll,
@@ -67,14 +69,17 @@ router.post('/login', authLimiter, validate(loginSchema), login);
  * @desc    Login/register with Google ID token
  * @access  Public
  */
+router.post('/google/nonce', authLimiter, googleNonce);
 router.post('/google', authLimiter, googleLogin);
+// Explicit account linking (F-07): authenticated user + fresh nonce-bound Google ID token.
+router.post('/google/link', authLimiter, authenticate, googleLink);
 
 /**
  * @route   POST /api/auth/refresh
  * @desc    Refresh access token
  * @access  Public (requires refresh token)
  */
-router.post('/refresh', validate(refreshTokenSchema), refresh);
+router.post('/refresh', authLimiter, validate(refreshTokenSchema), refresh);
 
 /**
  * @route   POST /api/auth/logout
@@ -109,15 +114,15 @@ router.post('/forgot-password',  authLimiter, forgotPasswordHandler);
 router.post('/reset-password',   authLimiter, resetPasswordHandler);
 
 // ─── Phone Verification (authenticated) ──────────────────────────────────────
-router.post('/send-phone-otp',   authenticate, sendPhoneOtpHandler);
-router.post('/verify-phone',     authenticate, verifyPhoneHandler);
+router.post('/send-phone-otp',   authLimiter, authenticate, sendPhoneOtpHandler);
+router.post('/verify-phone',     authLimiter, authenticate, verifyPhoneHandler);
 
 // ─── Profile & Password (authenticated) ──────────────────────────────────────
 router.put('/profile',           authenticate, updateProfileHandler);
-router.put('/change-password',   authenticate, changePasswordHandler);
+router.put('/change-password',   authLimiter, authenticate, changePasswordHandler);
 
 // ─── Email Verification ───────────────────────────────────────────────────────
-router.post('/send-email-verification', authenticate, sendEmailVerificationHandler);
-router.post('/verify-email',     verifyEmailHandler);  // public — token from email link
+router.post('/send-email-verification', authLimiter, authenticate, sendEmailVerificationHandler);
+router.post('/verify-email',     authLimiter, verifyEmailHandler);  // public — token from email link
 
 export default router;

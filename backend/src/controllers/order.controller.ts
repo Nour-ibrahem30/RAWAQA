@@ -279,7 +279,7 @@ export const updateStatus = async (req: Request, res: Response): Promise<void> =
       return;
     }
 
-    const order = await updateOrderStatus(id, status, notes);
+    const order = await updateOrderStatus(id, status, notes, { id: req.user?.userId ?? null, role: req.user?.role ?? 'admin' });
 
     res.status(200).json({
       success: true,
@@ -289,7 +289,7 @@ export const updateStatus = async (req: Request, res: Response): Promise<void> =
   } catch (error) {
     logError('Update order status error', error);
 
-    if (error instanceof Error && error.message.includes('Cannot transition')) {
+    if (error instanceof Error && (error.message.includes('Cannot transition') || error.message.includes('Only shipped') || error.message.includes('Inventory inconsistent') || error.message.includes('Cannot cancel'))) {
       res.status(400).json({
         success: false,
         error: 'Bad Request',
@@ -321,7 +321,7 @@ export const updatePayment = async (req: Request, res: Response): Promise<void> 
       return;
     }
 
-    const order = await updatePaymentStatus(id, paymentStatus, paymentDetails);
+    const order = await updatePaymentStatus(id, paymentStatus, paymentDetails, { id: req.user?.userId ?? null, role: req.user?.role ?? 'admin' });
 
     res.status(200).json({
       success: true,
@@ -330,6 +330,10 @@ export const updatePayment = async (req: Request, res: Response): Promise<void> 
     });
   } catch (error) {
     logError('Update payment status error', error);
+    if (error instanceof Error && (error.message.includes('Cannot transition') || error.message.includes('not found'))) {
+      res.status(400).json({ success: false, error: 'Bad Request', message: error.message });
+      return;
+    }
     res.status(500).json({
       success: false,
       error: 'Internal Server Error',

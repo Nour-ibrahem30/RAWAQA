@@ -34,7 +34,8 @@ export interface User {
 
 export interface AuthTokens {
   accessToken: string;
-  refreshToken: string;
+  /** Not returned any more: the refresh token is an httpOnly cookie (F-18). */
+  refreshToken?: string;
 }
 
 /* ============ CATEGORY ============ */

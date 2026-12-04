@@ -35,6 +35,14 @@ function isSessionValid(session: RefreshSession): boolean {
   return !session.revoked && new Date() <= session.expiresAt;
 }
 
+/** Server-side identity: ids from the verified token, role/email from the DB. */
+export function toRequestUser(
+  decoded: IAccessTokenPayload,
+  user: { id: string; email: string; role: UserRole }
+): IAccessTokenPayload {
+  return { userId: user.id, sessionId: decoded.sessionId, email: user.email, role: user.role };
+}
+
 // ─── authenticate ─────────────────────────────────────────────────────────────
 // Require a valid access token. Validates against the Prisma refresh_sessions
 // and users tables (PostgreSQL only — no Mongoose dependency).
@@ -92,8 +100,10 @@ export const authenticate = async (
       return;
     }
 
-    // 4. Attach decoded payload to request
-    req.user = decoded;
+    // 4. Attach identity. Authorization data (role, email) comes from the
+    //    database row loaded above, never from the token: a token's role claim
+    //    is only a snapshot and must not grant privileges (F-01).
+    req.user = toRequestUser(decoded, user);
     next();
   } catch (error) {
     res.status(500).json({
@@ -129,7 +139,7 @@ export const optionalAuth = async (
       ) {
         const user = await userRepository.findById(decoded.userId);
         if (user && user.isActive) {
-          req.user = decoded;
+          req.user = toRequestUser(decoded, user);
         }
       }
     } catch {

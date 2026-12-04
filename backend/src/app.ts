@@ -27,6 +27,7 @@ import { sentryErrorHandler } from './config/sentry';
 import { env } from './config/env';
 import logger, { logError } from './config/logger';
 import { checkPrismaConnection, runWithRequestPrisma } from './lib/prisma';
+import { createOriginPolicy } from './lib/origin-policy';
 
 // Webhook routes imported early - must be mounted BEFORE express.json() for raw body access
 import webhookRoutes from './routes/webhook.routes';
@@ -70,78 +71,35 @@ if (env.TRUST_PROXY) {
   app.set('trust proxy', 1);
 }
 
-// Universal Strict CORS & Preflight Handler (Enterprise Security Whitelist)
-const configuredOrigins = env.CORS_ORIGIN ? env.CORS_ORIGIN.split(',').map((o) => o.trim()) : [];
-
 // =============================================================================
-// ALLOWED ORIGINS — Production Security Allowlist
+// CORS — exact-origin allowlist (F-02)
 // =============================================================================
-// SECURITY: Only explicitly trusted origins are allowed. DO NOT use wildcard
-// patterns like "*.vercel.app" — any attacker can deploy a malicious site on
-// Vercel and bypass CSRF protection.
-//
-// Production origins must be explicitly listed here or in CORS_ORIGIN env var.
+// The same policy drives CORS and the CSRF origin check below. Origins are
+// matched exactly after normalization; there is no substring, suffix or
+// wildcard matching (see src/lib/origin-policy.ts). Extra trusted origins are
+// added through CORS_ORIGIN (comma-separated full origins).
 // =============================================================================
-const PRODUCTION_ALLOWED_ORIGINS = [
-  // Official RAWAQA Vercel deployment
-  'https://rawaqa-ruby.vercel.app',
-  // Add additional trusted Vercel preview URLs here if needed (e.g., for staging)
-  // 'https://rawaqa-staging.vercel.app',
-];
+const originPolicy = createOriginPolicy({ nodeEnv: env.NODE_ENV, configuredOrigins: env.CORS_ORIGIN });
+const isAllowedOrigin = (origin: string): boolean => originPolicy.isAllowed(origin);
 
-const isAllowedOrigin = (origin: string): boolean => {
-  if (!origin) return true;
-  try {
-    const url = new URL(origin);
-    const hostname = url.hostname;
-    const fullOrigin = url.origin; // includes protocol
-
-    // 1. Check explicit production origins (exact match, including protocol)
-    if (PRODUCTION_ALLOWED_ORIGINS.includes(fullOrigin)) return true;
-
-    // 2. Allow official brand domain & subdomains
-    if (hostname === 'rawaqa.com' || hostname.endsWith('.rawaqa.com')) return true;
-
-    // 3. Allow local development ONLY in non-production environments
-    // SECURITY: Prevents production API from accepting requests from localhost origins
-    if (env.NODE_ENV !== 'production' && (hostname === 'localhost' || hostname === '127.0.0.1')) return true;
-
-    // 4. Allow any explicitly configured origins in ENV (exact match)
-    // CORS_ORIGIN should contain full origins like "https://example.com"
-    if (configuredOrigins.includes(fullOrigin)) return true;
-
-    // 5. Fallback: check if hostname appears in configured origins (legacy compat)
-    if (configuredOrigins.some((allowed) => allowed.includes(hostname))) return true;
-
-    return false;
-  } catch {
-    return false;
-  }
-};
+const DEFAULT_ALLOWED_HEADERS =
+  'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Session-ID, Idempotency-Key, Accept-Language, Cache-Control, Pragma, sentry-trace, baggage, X-Google-Binding';
 
 app.use((req: Request, res: Response, next: NextFunction) => {
   const origin = req.headers.origin;
+  // Responses differ per Origin; caches must key on it.
+  res.vary('Origin');
 
-  if (origin && isAllowedOrigin(origin)) {
+  if (typeof origin === 'string' && isAllowedOrigin(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
-  } else if (!origin) {
-    // Mobile apps, server-to-server, curl
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD');
+    res.setHeader('Access-Control-Allow-Headers', DEFAULT_ALLOWED_HEADERS);
+    res.setHeader('Access-Control-Max-Age', '86400');
   }
-
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD');
-
-  const requestedHeaders = req.headers['access-control-request-headers'];
-  if (requestedHeaders) {
-    res.setHeader('Access-Control-Allow-Headers', requestedHeaders);
-  } else {
-    res.setHeader(
-      'Access-Control-Allow-Headers',
-      'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Session-ID, Idempotency-Key, idempotency-key, Accept-Language, accept-language, Cache-Control, Pragma, sentry-trace, baggage'
-    );
-  }
-  res.setHeader('Access-Control-Max-Age', '86400');
+  // No CORS headers at all for missing, "null", malformed or untrusted origins:
+  // the browser then blocks the cross-origin read. Requests without Origin
+  // (server-to-server, health probes, webhooks) do not need CORS headers.
 
   if (req.method === 'OPTIONS') {
     res.status(204).end();
@@ -151,57 +109,54 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 });
 
 // =============================================================================
-// CSRF PROTECTION (Origin/Referer Validation for State-Changing Requests)
+// CSRF PROTECTION (Origin / Referer / Fetch-Metadata) — F-02
 // =============================================================================
-// Defense-in-depth against CSRF attacks when using SameSite=None cookies.
-// Validates that state-changing requests (POST, PUT, PATCH, DELETE) originate
-// from allowed domains by checking Origin or Referer headers.
-// This complements JWT authentication but provides additional protection for
-// cookie-based authentication flows.
+// Auth cookies are SameSite=None in production, so every state-changing
+// request is checked:
+//  1. Origin present      -> must be an exact allowlisted origin ("null" and
+//                            malformed values are rejected).
+//  2. No Origin, Referer  -> the Referer's origin must be allowlisted.
+//  3. Neither header      -> rejected if Sec-Fetch-Site says cross-site/same-site
+//                            (a browser request that hid its origin); otherwise
+//                            allowed as a non-browser client (curl, server-to-
+//                            server, Kashier webhook). Such clients cannot carry
+//                            a victim's browser cookies.
+// =============================================================================
+const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const CSRF_EXEMPT_PATH = /^\/(api\/)?(health|ready|live)(\/|$)/;
+
+const csrfForbidden = (res: Response): void => {
+  res.status(403).json({
+    error: 'Forbidden',
+    message: 'Cross-origin request blocked by CSRF protection',
+  });
+};
+
 app.use((req: Request, res: Response, next: NextFunction) => {
-  // Only validate state-changing methods
-  const stateChangingMethods = ['POST', 'PUT', 'PATCH', 'DELETE'];
-  if (!stateChangingMethods.includes(req.method)) {
-    return next();
-  }
+  if (!STATE_CHANGING_METHODS.has(req.method)) return next();
 
-  // Skip CSRF check for health endpoints and API docs
-  const path = req.originalUrl || req.url || req.path;
-  if (path.includes('/health') || path.includes('/docs')) {
-    return next();
-  }
+  const path = (req.originalUrl || req.url || '').split('?')[0] ?? '';
+  if (CSRF_EXEMPT_PATH.test(path)) return next();
 
-  // Get Origin or fall back to Referer
   const origin = req.headers.origin;
+  if (typeof origin === 'string') {
+    return isAllowedOrigin(origin) ? next() : csrfForbidden(res);
+  }
+
   const referer = req.headers.referer;
-
-  // If Origin header is present, validate it
-  if (origin) {
-    if (isAllowedOrigin(origin)) {
-      return next();
-    }
-    // Origin present but not allowed - reject
-    res.status(403).json({
-      error: 'Forbidden',
-      message: 'Cross-origin request blocked by CSRF protection',
-    });
-    return;
-  }
-
-  // If no Origin, check Referer (less reliable but provides some protection)
-  if (referer) {
+  if (typeof referer === 'string' && referer.length > 0) {
+    let refererOrigin: string | null = null;
     try {
-      const refererOrigin = new URL(referer).origin;
-      if (isAllowedOrigin(refererOrigin)) {
-        return next();
-      }
+      refererOrigin = new URL(referer).origin;
     } catch {
-      // Invalid referer URL, continue to allow (mobile apps, API clients)
+      refererOrigin = null;
     }
+    return refererOrigin && isAllowedOrigin(refererOrigin) ? next() : csrfForbidden(res);
   }
 
-  // No Origin/Referer header - allow for API clients (curl, mobile apps, server-to-server)
-  // These requests cannot carry cross-site cookies anyway (browser-only behavior)
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (fetchSite === 'cross-site' || fetchSite === 'same-site') return csrfForbidden(res);
+
   next();
 });
 
@@ -231,15 +186,17 @@ export const readyHealthHandler = async (_req: Request, res: Response): Promise<
   });
 };
 
-// Dedicated PostgreSQL diagnostic probe endpoint (safe, non-destructive)
+// PostgreSQL connectivity probe (public, so it reports state only).
+// F-15: it previously returned the database host parsed from DATABASE_URL.
+// Infrastructure details (host, user, connection string, provider) are never
+// returned; operators use the Neon / Cloudflare dashboards for those.
 export const dbDiagnosticHandler = async (_req: Request, res: Response): Promise<void> => {
   const connected = await checkPrismaConnection();
-  const host = (process.env.DATABASE_URL || '').match(/@([^/?]+)/)?.[1] || null;
+  res.setHeader('Cache-Control', 'no-store');
   res.status(200).json({
     engine: 'postgresql',
     connected,
     configured: !!process.env.DATABASE_URL,
-    host,
     timestamp: new Date().toISOString(),
   });
 };
@@ -363,8 +320,10 @@ apiPrefixesForWebhooks.forEach(prefix => {
 });
 
 // Body Parser
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+// 1 MB: no endpoint sends large JSON (images use multipart). Bounds body-parsing
+// memory, including the zod <4.6.6 collection-size advisory (F-16 exception).
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
 // Cookie Parser
 app.use(cookieParser());
@@ -456,7 +415,7 @@ import { featureFlag } from './middleware/feature-flag.middleware';
 // Serve uploaded files statically.
 // NOTE: Local static uploads are a Node-only capability and do NOT function on
 // Cloudflare Workers (no persistent filesystem). Upload storage moves to R2 in a
-// dedicated later phase — see docs/05-database/cloudflare-workers-migration.md §7.
+// dedicated later phase — see docs/archive/database/cloudflare-workers-migration.md §7.
 // `__dirname` is a CommonJS-only global that does not exist in the ESM Worker
 // bundle (ReferenceError at module scope), so this mount is registered on Node
 // only. Node/Render behavior is unchanged; on the Worker the (deferred) upload

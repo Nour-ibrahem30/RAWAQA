@@ -20,6 +20,7 @@ import { orderRepository }   from '../repositories/order.repository';
 import { productRepository } from '../repositories/product.repository';
 import { cartRepository }    from '../repositories/cart.repository';
 import { outboxRepository }  from '../repositories/outbox.repository';
+import { assertCancellable, writeAudit, Actor, TransitionError } from './order-lifecycle';
 import { prisma }            from '../lib/prisma';
 import { applyCoupon }                from './coupon.service';
 import { invalidateProductsCache }    from './product.service';
@@ -500,50 +501,90 @@ export const processCheckout = async (input: CheckoutInput): Promise<CheckoutRes
 };
 
 // ─── cancelOrder ──────────────────────────────────────────────────────────────
-export const cancelOrder = async (orderId: string, reason: string): Promise<any> => {
+/**
+ * Cancel an order and release its reserved stock (F-05).
+ *  - customers: only pending / pending_payment and not paid;
+ *  - admins: up to processing; shipped/delivered orders are never cancelled
+ *    here (returns are a separate, unimplemented workflow).
+ * A paid order cancelled by an admin keeps paymentStatus=paid and emits
+ * RefundRequired: refunds are issued manually (business decision, no
+ * automatic refund).
+ * The status change is a compare-and-swap, so concurrent cancels release
+ * stock once.
+ */
+export const cancelOrder = async (
+  orderId: string,
+  reason: string,
+  actor: Actor = { id: null, role: 'system' }
+): Promise<any> => {
+  const isAdmin = actor.role === 'admin' || actor.role === 'super_admin' || actor.role.startsWith('system');
   return prisma.$transaction(async (tx) => {
     const order = await tx.order.findUnique({
       where: { id: orderId },
       include: { items: true },
     });
     if (!order) throw new Error('Order not found');
-    if (order.status === OrderStatus.cancelled || order.status === OrderStatus.delivered) {
-      throw new Error(`Cannot cancel order with status: ${order.status}`);
-    }
+    assertCancellable(order, isAdmin);
 
-    // Release inventory for each reserved item (parallel — each is an atomic UPDATE)
-    await Promise.all(
-      order.items
-        .filter((item) => item.productId && item.inventoryReserved)
-        .map((item) => productRepository.releaseStock(item.productId!, item.quantity, tx))
-    );
-
-    const updated = await tx.order.update({
-      where: { id: orderId },
-      data:  {
-        status:      OrderStatus.cancelled,
-        cancelReason: reason,
-        cancelledAt: new Date(),
-      },
-      include: { items: true },
+    const claimed = await tx.order.updateMany({
+      where: { id: orderId, status: order.status },
+      data: { status: OrderStatus.cancelled, cancelReason: reason, cancelledAt: new Date() },
     });
+    if (claimed.count !== 1) throw new TransitionError('order changed concurrently; reload and retry');
+
+    for (const item of order.items) {
+      if (item.productId && item.inventoryReserved) {
+        await productRepository.releaseStock(item.productId, item.quantity, tx);
+      }
+    }
+    await tx.orderItem.updateMany({ where: { orderId }, data: { inventoryReserved: false } });
 
     await outboxRepository.createEvent(
-      {
-        aggregateType: 'Order',
-        aggregateId:   orderId,
-        eventType:     'OrderCancelled',
-        payload:       { orderId, reason },
-      },
+      { aggregateType: 'Order', aggregateId: orderId, eventType: 'OrderCancelled', payload: { orderId, reason } },
       tx
     );
+    if (order.paymentStatus === 'paid') {
+      await outboxRepository.createEvent(
+        {
+          aggregateType: 'Order',
+          aggregateId: orderId,
+          eventType: 'RefundRequired',
+          payload: { orderId, orderNumber: order.orderNumber, reason: 'paid_order_cancelled' },
+        },
+        tx
+      );
+    }
+    await writeAudit(tx, {
+      actor,
+      action: 'order.cancel',
+      targetType: 'Order',
+      targetId: orderId,
+      before: order as any,
+      after: { status: OrderStatus.cancelled, paymentStatus: order.paymentStatus },
+      reason,
+    });
 
+    const updated = await tx.order.findUnique({ where: { id: orderId }, include: { items: true } });
     return normaliseOrder(updated);
   });
 };
 
 // ─── confirmDelivery ──────────────────────────────────────────────────────────
-export const confirmDelivery = async (orderId: string): Promise<any> => {
+/**
+ * Mark a shipped order delivered and commit its stock (F-04).
+ *  - reserved items: reservation -> sold (guarded; never negative);
+ *  - unreserved items (legacy/repaired orders): taken from available stock,
+ *    guarded so it fails instead of overselling;
+ *  - any guard failure aborts the whole delivery (inventory needs
+ *    reconciliation first);
+ *  - the shipped -> delivered change is a compare-and-swap, so a duplicate or
+ *    concurrent confirmation commits stock once;
+ *  - paymentStatus becomes paid only for COD (cash collected on delivery).
+ */
+export const confirmDelivery = async (
+  orderId: string,
+  actor: Actor = { id: null, role: 'system' }
+): Promise<any> => {
   return prisma.$transaction(async (tx) => {
     const order = await tx.order.findUnique({
       where: { id: orderId },
@@ -553,33 +594,44 @@ export const confirmDelivery = async (orderId: string): Promise<any> => {
     if (order.status !== OrderStatus.shipped) {
       throw new Error('Only shipped orders can be marked as delivered');
     }
+    if (order.paymentMethod !== 'cod' && order.paymentStatus !== PaymentStatus.paid) {
+      throw new TransitionError(`${order.paymentMethod} order is not paid`);
+    }
 
-    // Deduct onHandQuantity and reservedQuantity atomically (parallel)
-    await Promise.all(
-      order.items
-        .filter((item) => item.productId)
-        .map((item) => productRepository.commitStock(item.productId!, item.quantity, tx))
-    );
-
-    const updated = await tx.order.update({
-      where: { id: orderId },
-      data:  {
-        status:        OrderStatus.delivered,
-        paymentStatus: PaymentStatus.paid,
+    const claimed = await tx.order.updateMany({
+      where: { id: orderId, status: OrderStatus.shipped },
+      data: {
+        status: OrderStatus.delivered,
+        ...(order.paymentMethod === 'cod' ? { paymentStatus: PaymentStatus.paid } : {}),
       },
-      include: { items: true },
     });
+    if (claimed.count !== 1) throw new Error('Only shipped orders can be marked as delivered');
+
+    for (const item of order.items) {
+      if (!item.productId) continue;
+      const ok = item.inventoryReserved
+        ? await productRepository.commitStock(item.productId, item.quantity, tx)
+        : await productRepository.consumeUnreservedStock(item.productId, item.quantity, tx);
+      if (!ok) {
+        throw new Error(`Inventory inconsistent for ${item.snapshotSku}; reconcile stock before confirming delivery`);
+      }
+    }
+    await tx.orderItem.updateMany({ where: { orderId }, data: { inventoryReserved: false } });
 
     await outboxRepository.createEvent(
-      {
-        aggregateType: 'Order',
-        aggregateId:   orderId,
-        eventType:     'OrderDelivered',
-        payload:       { orderId },
-      },
+      { aggregateType: 'Order', aggregateId: orderId, eventType: 'OrderDelivered', payload: { orderId } },
       tx
     );
+    await writeAudit(tx, {
+      actor,
+      action: 'order.deliver',
+      targetType: 'Order',
+      targetId: orderId,
+      before: order as any,
+      after: { status: OrderStatus.delivered, paymentStatus: order.paymentMethod === 'cod' ? 'paid' : order.paymentStatus },
+    });
 
+    const updated = await tx.order.findUnique({ where: { id: orderId }, include: { items: true } });
     return normaliseOrder(updated);
   });
 };

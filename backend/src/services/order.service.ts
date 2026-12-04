@@ -7,6 +7,8 @@ import { Prisma, OrderStatus, PaymentStatus } from '../generated/prisma/client';
 import { orderRepository }  from '../repositories/order.repository';
 import { outboxRepository } from '../repositories/outbox.repository';
 import { prisma }           from '../lib/prisma';
+import { cancelOrder, confirmDelivery } from './checkout.service';
+import { assertAdminOrderTransition, assertAdminPaymentTransition, writeAudit, Actor, TransitionError } from './order-lifecycle';
 
 // ─── Re-export types callers depend on ────────────────────────────────────────
 export { OrderStatus, PaymentStatus };
@@ -189,34 +191,33 @@ export const getUserOrders = async (
 };
 
 // ─── updateOrderStatus ────────────────────────────────────────────────────────
+/**
+ * Admin order status change (F-06). Enforces ADMIN_ORDER_TRANSITIONS, routes
+ * cancellations and deliveries through the stock-aware workflows, uses a
+ * compare-and-swap on the current status and writes an audit record.
+ */
 export const updateOrderStatus = async (
   orderId: string,
   status:  OrderStatus,
-  notes?:  string
+  notes?:  string,
+  actor:   Actor = { id: null, role: 'admin' }
 ): Promise<any> => {
+  // Accept UUID or orderNumber
+  const order = await prisma.order.findFirst({
+    where: { OR: [{ id: orderId }, { orderNumber: orderId }] },
+  });
+  if (!order) throw new Error('Order not found');
+  if (!Object.values(OrderStatus).includes(status)) throw new TransitionError(`invalid order status: ${status}`);
+
+  assertAdminOrderTransition(order.status, status, { paymentMethod: order.paymentMethod, paymentStatus: order.paymentStatus });
+
+  if (status === OrderStatus.cancelled) return cancelOrder(order.id, notes || 'Cancelled by admin', actor);
+  if (status === OrderStatus.delivered) return confirmDelivery(order.id, actor);
+
   return prisma.$transaction(async (tx) => {
-    // Accept UUID or orderNumber
-    const order = await tx.order.findFirst({
-      where: { OR: [{ id: orderId }, { orderNumber: orderId }] },
-    });
-    if (!order) throw new Error('Order not found');
-
-    validateStatusTransition(order.status, status);
-
     const previousStatus = order.status;
-    const updateData: any = { status };
-
-    // Timestamp updates matching Mongoose version
-    if (status === OrderStatus.cancelled) {
-      updateData.cancelledAt = new Date();
-      if (notes) updateData.cancelReason = notes;
-    }
-
-    const updated = await tx.order.update({
-      where: { id: order.id },
-      data:  updateData,
-      include: { items: true },
-    });
+    const claimed = await tx.order.updateMany({ where: { id: order.id, status: previousStatus }, data: { status } });
+    if (claimed.count !== 1) throw new TransitionError('order changed concurrently; reload and retry');
 
     await outboxRepository.createEvent(
       {
@@ -227,26 +228,37 @@ export const updateOrderStatus = async (
       },
       tx
     );
+    await writeAudit(tx, {
+      actor, action: 'order.status', targetType: 'Order', targetId: order.id,
+      before: order as any, after: { status, paymentStatus: order.paymentStatus }, reason: notes ?? null,
+    });
 
+    const updated = await tx.order.findUnique({ where: { id: order.id }, include: { items: true } });
     return normaliseOrder(updated);
   });
 };
 
 // ─── updatePaymentStatus ──────────────────────────────────────────────────────
+/**
+ * Admin payment status change (F-06): COD only (cash collected / refunded).
+ * Online payment status is written exclusively by the signed provider webhook.
+ */
 export const updatePaymentStatus = async (
   orderId:        string,
   paymentStatus:  PaymentStatus,
-  _paymentDetails?: any
+  _paymentDetails?: any,
+  actor:          Actor = { id: null, role: 'admin' }
 ): Promise<any> => {
   return prisma.$transaction(async (tx) => {
     const order = await tx.order.findUnique({ where: { id: orderId } });
     if (!order) throw new Error('Order not found');
+    assertAdminPaymentTransition(order, paymentStatus);
 
-    const updated = await tx.order.update({
-      where: { id: orderId },
+    const claimed = await tx.order.updateMany({
+      where: { id: orderId, paymentStatus: order.paymentStatus },
       data:  { paymentStatus },
-      include: { items: true },
     });
+    if (claimed.count !== 1) throw new TransitionError('order changed concurrently; reload and retry');
 
     await outboxRepository.createEvent(
       {
@@ -257,7 +269,12 @@ export const updatePaymentStatus = async (
       },
       tx
     );
+    await writeAudit(tx, {
+      actor, action: 'order.paymentStatus', targetType: 'Order', targetId: orderId,
+      before: order as any, after: { status: order.status, paymentStatus },
+    });
 
+    const updated = await tx.order.findUnique({ where: { id: orderId }, include: { items: true } });
     return normaliseOrder(updated);
   });
 };
@@ -341,11 +358,3 @@ export const exportOrdersCSV = async (filters: OrderFilters): Promise<string> =>
 
   return [header, ...rows].join('\n');
 };
-
-// ─── validateStatusTransition ─────────────────────────────────────────────────
-function validateStatusTransition(current: OrderStatus, next: OrderStatus): void {
-  if (current === next) return;
-  const valid = Object.values(OrderStatus);
-  if (!valid.includes(next)) throw new Error(`Invalid order status: ${next}`);
-  // Admin has full control — no rigid state machine (matches Mongoose version)
-}

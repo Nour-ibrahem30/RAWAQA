@@ -8,6 +8,7 @@ import { Prisma }             from '../generated/prisma/client';
 import { prisma }             from '../lib/prisma';
 import { logError, logInfo }  from '../config/logger';
 
+// eslint-disable-next-line @typescript-eslint/no-require-imports -- heavy module, loaded only when an export is requested
 const getExcelJS = (): typeof import('exceljs') => require('exceljs');
 
 // ─── Styling helpers (identical to Mongoose version) ──────────────────────────

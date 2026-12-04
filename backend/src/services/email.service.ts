@@ -5,6 +5,7 @@
  */
 
 import nodemailer, { Transporter } from 'nodemailer';
+import { maskEmail } from '../lib/redact';
 import { env } from '../config/env';
 import { logInfo, logError } from '../config/logger';
 
@@ -41,6 +42,9 @@ const baseTemplate = (content: string) => `
   </div>
 </body>
 </html>`;
+
+const escapeHtml = (value: string): string =>
+  value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
 
 class EmailService {
   private transporter: Transporter | null = null;
@@ -81,7 +85,7 @@ class EmailService {
     if (!this.isConfigured || !this.transporter) {
       // Development fallback
       if (env.NODE_ENV === 'development') {
-        logInfo(`[EMAIL DEV] To: ${params.to} | Subject: ${params.subject}`);
+        logInfo(`[EMAIL DEV] To: ${maskEmail(params.to)} | Subject: ${params.subject}`);
         return { success: true, messageId: 'dev-mock' };
       }
       return { success: false, error: 'Email service not configured' };
@@ -96,7 +100,7 @@ class EmailService {
         text:    params.text,
       });
 
-      logInfo(`Email sent to ${params.to}: ${info.messageId}`);
+      logInfo(`Email sent to ${maskEmail(params.to)}: ${info.messageId}`);
       return { success: true, messageId: info.messageId };
     } catch (err) {
       logError('Email send failed', err);
@@ -161,6 +165,26 @@ class EmailService {
     });
   }
 
+  // ─── Payment received (Kashier) ─────────────────────────────────────────────
+  async sendPaymentReceived(params: {
+    email:       string;
+    firstName:   string;
+    orderNumber: string;
+    amount:      number;
+  }): Promise<EmailResult> {
+    const html = baseTemplate(`
+      <p>مرحباً ${escapeHtml(params.firstName)}،</p>
+      <p>تم استلام دفعتك بنجاح للطلب <strong>${escapeHtml(params.orderNumber)}</strong>.</p>
+      <p>المبلغ: <strong>${params.amount.toFixed(2)} جنيه</strong></p>
+      <p>سنبدأ تجهيز طلبك الآن.</p>
+    `);
+    return this.send({
+      to:      params.email,
+      subject: `تم استلام الدفع — طلب #${params.orderNumber} — روقة`,
+      html,
+      text:    `تم استلام دفعتك للطلب ${params.orderNumber} بمبلغ ${params.amount.toFixed(2)} جنيه.`,
+    });
+  }
   // ─── Email verification ─────────────────────────────────────────────────────
   async sendEmailVerification(params: {
     email:     string;
